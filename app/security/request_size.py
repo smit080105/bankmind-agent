@@ -43,10 +43,10 @@ class RequestBodyLimitMiddleware:
 
         async def replay_body() -> Message:
             nonlocal sent_body
-            if sent_body:
-                return {"type": "http.request", "body": b"", "more_body": False}
-            sent_body = True
-            return {"type": "http.request", "body": bytes(body), "more_body": False}
+            if not sent_body:
+                sent_body = True
+                return {"type": "http.request", "body": bytes(body), "more_body": False}
+            return await receive()
 
         await self.app(scope, replay_body, send)
 

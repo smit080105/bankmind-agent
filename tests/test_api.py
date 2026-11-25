@@ -236,6 +236,34 @@ class TestDecideEndpoint:
 
         anyio.run(exercise, backend="asyncio")
 
+    def test_request_body_replay_forwards_disconnect(self):
+        async def exercise():
+            messages = iter([
+                {"type": "http.request", "body": b"payload", "more_body": False},
+                {"type": "http.disconnect"},
+            ])
+            received = []
+
+            async def receive():
+                return next(messages)
+
+            async def send(message):
+                pass
+
+            async def downstream(scope, replay_receive, send):
+                received.append(await replay_receive())
+                received.append(await replay_receive())
+
+            middleware = RequestBodyLimitMiddleware(downstream, max_body_size=64)
+            await middleware({"type": "http", "headers": []}, receive, send)
+
+            assert received == [
+                {"type": "http.request", "body": b"payload", "more_body": False},
+                {"type": "http.disconnect"},
+            ]
+
+        anyio.run(exercise, backend="asyncio")
+
 
 class TestDashboardMount:
     def test_index_html_served_at_root(self, monkeypatch, tmp_path):
