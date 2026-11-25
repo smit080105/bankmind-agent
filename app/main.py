@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -59,6 +60,10 @@ logger = logging.getLogger("bankmind")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    if "*" in CORS_ALLOWED_ORIGINS:
+        raise RuntimeError(
+            "CORS_ALLOWED_ORIGINS must list explicit origins; '*' is not allowed."
+        )
     if AUTH_MODE == "api_key":
         if not BANKMIND_API_KEY:
             raise RuntimeError(
@@ -204,11 +209,21 @@ async def protect_api_and_set_security_headers(request, call_next):
 
 
 def _required_entra_roles(path: str, method: str) -> set[str]:
-    if path == "/api/decide" and method == "POST":
+    if method == "POST" and path == "/api/decide":
         return {"BankMind.Operator"}
-    if path.endswith("/review") and method == "POST":
+    if method == "POST" and re.fullmatch(r"/api/escalations/[^/]+/review", path):
         return {"BankMind.Reviewer"}
-    return {"BankMind.Reader", "BankMind.Reviewer", "BankMind.Operator"}
+    if method == "GET" and path in {
+        "/api/customers",
+        "/api/escalations",
+        "/api/audit/verify",
+        "/api/audit/ledger",
+        "/api/accounting/ledger",
+    }:
+        return {"BankMind.Reader", "BankMind.Reviewer", "BankMind.Operator"}
+    if method == "GET" and re.fullmatch(r"/api/escalations/[^/]+", path):
+        return {"BankMind.Reader", "BankMind.Reviewer", "BankMind.Operator"}
+    return set()
 
 
 @app.get("/api/health")

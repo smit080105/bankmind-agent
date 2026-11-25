@@ -300,6 +300,49 @@ class TestEntraAuthentication:
         }, headers={"Authorization": "Bearer reviewer-token"})
         assert reviewer_response.status_code == 404
 
+    def test_entra_authorization_denies_unmapped_api_routes(
+        self, monkeypatch, tmp_path
+    ):
+        client = _client(monkeypatch, tmp_path)
+        monkeypatch.setattr("app.main.AUTH_MODE", "entra")
+        monkeypatch.setattr(
+            "app.main.validate_entra_access_token",
+            lambda token: {"roles": ["BankMind.Operator"]},
+        )
+
+        response = client.get(
+            "/api/new-sensitive-endpoint",
+            headers={"Authorization": "Bearer operator-token"},
+        )
+        assert response.status_code == 403
+
+    def test_entra_role_map_is_method_specific(self, monkeypatch, tmp_path):
+        client = _client(monkeypatch, tmp_path)
+        monkeypatch.setattr("app.main.AUTH_MODE", "entra")
+        monkeypatch.setattr(
+            "app.main.validate_entra_access_token",
+            lambda token: {"roles": ["BankMind.Reviewer"]},
+        )
+
+        response = client.post(
+            "/api/decide",
+            json={
+                "customer_id": "CUST1001",
+                "request_type": "loan_rate_negotiation",
+                "customer_message": "test",
+            },
+            headers={"Authorization": "Bearer reviewer-token"},
+        )
+        assert response.status_code == 403
+
+    def test_wildcard_cors_fails_startup(self, monkeypatch, tmp_path):
+        client = _client(monkeypatch, tmp_path)
+        monkeypatch.setattr("app.main.CORS_ALLOWED_ORIGINS", ["*"])
+
+        with pytest.raises(RuntimeError, match="must list explicit origins"):
+            with client:
+                pass
+
     def test_invalid_entra_token_is_rejected(self, monkeypatch, tmp_path):
         client = _client(monkeypatch, tmp_path)
         monkeypatch.setattr("app.main.AUTH_MODE", "entra")
