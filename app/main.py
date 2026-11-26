@@ -15,11 +15,12 @@ from pathlib import Path
 from typing import Optional
 
 import jwt
-from fastapi import FastAPI, HTTPException, Header, Query, Response
+from fastapi import FastAPI, HTTPException, Header, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from jwt import PyJWKClientConnectionError, PyJWKClientError
 
 from app.config import (
@@ -31,6 +32,7 @@ from app.config import (
     ENTRA_REDIRECT_URI,
     ENTRA_SPA_CLIENT_ID,
     ENTRA_TENANT_ID,
+    TRUSTED_HOSTS,
 )
 from app.database import (
     init_schema,
@@ -57,6 +59,8 @@ from app.security.request_size import RequestBodyLimitMiddleware
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("bankmind")
 
+IDEMPOTENCY_KEY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{7,127}$")
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -64,6 +68,8 @@ async def lifespan(app: FastAPI):
         raise RuntimeError(
             "CORS_ALLOWED_ORIGINS must list explicit origins; '*' is not allowed."
         )
+    if "*" in TRUSTED_HOSTS:
+        raise RuntimeError("TRUSTED_HOSTS must list explicit hosts; '*' is not allowed.")
     if AUTH_MODE == "api_key":
         if not BANKMIND_API_KEY:
             raise RuntimeError(
@@ -105,6 +111,7 @@ app = FastAPI(
 )
 
 app.add_middleware(RequestBodyLimitMiddleware, max_body_size=64 * 1024)
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=TRUSTED_HOSTS)
 
 app.add_middleware(
     CORSMiddleware,
@@ -205,6 +212,12 @@ async def protect_api_and_set_security_headers(request, call_next):
         )
     if request.url.path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store"
+    forwarded_proto = request.headers.get("x-forwarded-proto", "").lower()
+    if request.url.scheme == "https" or forwarded_proto == "https":
+        response.headers["Strict-Transport-Security"] = (
+            "max-age=31536000; includeSubDomains"
+        )
+    response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
     return response
 
 
@@ -255,12 +268,26 @@ def list_customers():
 
 
 @app.post("/api/decide", response_model=Decision)
-def decide(req: DecisionRequest, response: Response, idempotency_key: Optional[str] = Header(None)):
+def decide(
+    req: DecisionRequest,
+    request: Request,
+    response: Response,
+    idempotency_key: Optional[str] = Header(None),
+):
     # 1. Check idempotency key if provided
     request_hash = ""
     if idempotency_key:
+        if not IDEMPOTENCY_KEY_PATTERN.fullmatch(idempotency_key):
+            raise HTTPException(
+                status_code=422,
+                detail="Idempotency-Key must be 8-128 characters using letters, numbers, '.', '_' or '-'.",
+            )
+        authorization = request.headers.get("authorization", "")
+        scoped_key = hashlib.sha256(
+            f"{authorization}|{idempotency_key}".encode("utf-8")
+        ).hexdigest()
         request_hash = hashlib.sha256(req.model_dump_json().encode("utf-8")).hexdigest()
-        cached = get_idempotency_record(idempotency_key)
+        cached = get_idempotency_record(scoped_key)
         if cached:
             if cached["request_hash"] != request_hash:
                 raise HTTPException(
@@ -275,7 +302,15 @@ def decide(req: DecisionRequest, response: Response, idempotency_key: Optional[s
         decision = supervisor.handle_request(req)
         # 3. Store idempotency record if requested
         if idempotency_key:
-            save_idempotency_record(idempotency_key, request_hash, decision.model_dump_json())
+            stored = save_idempotency_record(scoped_key, request_hash, decision.model_dump_json())
+            if stored:
+                if stored["request_hash"] != request_hash:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Idempotency-Key was already used with a different request.",
+                    )
+                response.headers["X-Cache-Hit"] = "true"
+                return Decision.model_validate_json(stored["response_body"])
         return decision
     except RuntimeError as e:
         logger.exception("Decision processing failed")
@@ -296,7 +331,12 @@ def decide(req: DecisionRequest, response: Response, idempotency_key: Optional[s
 # ---------------------------------------------------------------------------
 
 @app.get("/api/escalations")
-def list_escalations(status: Optional[str] = None):
+def list_escalations(
+    status: Optional[str] = Query(
+        default=None,
+        pattern="^(pending|approved|rejected|overridden)$",
+    )
+):
     """Lists escalations for relationship managers and underwriters."""
     return get_escalations(status=status)
 
@@ -304,6 +344,8 @@ def list_escalations(status: Optional[str] = None):
 @app.get("/api/escalations/{case_id}")
 def get_escalation(case_id: str):
     """Retrieves full case context for a specific escalation."""
+    if not re.fullmatch(r"ESC-[A-Z0-9-]{6,128}", case_id):
+        raise HTTPException(status_code=404, detail="Escalation case not found.")
     case = get_escalation_by_id(case_id)
     if not case:
         raise HTTPException(status_code=404, detail=f"Escalation case '{case_id}' not found.")
@@ -315,6 +357,8 @@ def review_escalation(case_id: str, review: EscalationReviewRequest):
     """Allows a human underwriter or relationship manager to Approve, Reject,
     or Override an escalated case, executing terms and logging cryptographic audit records.
     """
+    if not re.fullmatch(r"ESC-[A-Z0-9-]{6,128}", case_id):
+        raise HTTPException(status_code=404, detail="Escalation case not found.")
     case = get_escalation_by_id(case_id)
     if not case:
         raise HTTPException(status_code=404, detail=f"Escalation case '{case_id}' not found.")

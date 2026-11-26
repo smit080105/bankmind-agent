@@ -55,4 +55,8 @@ class RequestBodyLimitMiddleware:
             status_code=413,
             content={"detail": "Request body exceeds the allowed size."},
         )
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        response.headers["Cache-Control"] = "no-store"
         await response(scope, receive, send)

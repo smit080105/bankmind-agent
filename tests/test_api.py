@@ -208,6 +208,24 @@ class TestDecideEndpoint:
         )
         assert response.status_code == 413
         assert response.json()["detail"] == "Request body exceeds the allowed size."
+        assert response.headers["X-Content-Type-Options"] == "nosniff"
+        assert response.headers["Cache-Control"] == "no-store"
+
+    def test_invalid_idempotency_key_is_rejected(self, monkeypatch, tmp_path):
+        client = _client(monkeypatch, tmp_path)
+        response = client.post(
+            "/api/decide",
+            json={
+                "customer_id": "CUST1001",
+                "request_type": "loan_rate_negotiation",
+                "customer_message": "test",
+            },
+            headers={
+                "Authorization": f"Bearer {_TEST_API_KEY}",
+                "Idempotency-Key": "bad key",
+            },
+        )
+        assert response.status_code == 422
 
     def test_request_body_limit_catches_oversized_streams(self):
         async def exercise():

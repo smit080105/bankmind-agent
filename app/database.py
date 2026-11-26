@@ -106,9 +106,13 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
 @contextmanager
 def get_conn():
     Path(DATABASE_PATH).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DATABASE_PATH)
+    conn = sqlite3.connect(DATABASE_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 30000")
+    conn.execute("PRAGMA secure_delete = ON")
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA synchronous = FULL")
     try:
         yield conn
         conn.commit()
@@ -191,6 +195,7 @@ def record_action(customer_id: str, action_type: str, details_json: str,
                    executed_on: str, outcome: str) -> dict:
     """Records an action in the cryptographic tamper-evident audit ledger."""
     with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         # Fetch the hash of the latest block to chain onto
         row = conn.execute("SELECT record_hash FROM action_ledger ORDER BY id DESC LIMIT 1").fetchone()
         prev_hash = row["record_hash"] if (row and row["record_hash"]) else audit.GENESIS_HASH
@@ -343,11 +348,18 @@ def get_idempotency_record(key: str) -> dict | None:
         return dict(row) if row else None
 
 
-def save_idempotency_record(key: str, request_hash: str, response_body: str):
+def save_idempotency_record(key: str, request_hash: str, response_body: str) -> dict | None:
     now = datetime.datetime.now().isoformat()
     with get_conn() as conn:
         conn.execute(
-            """INSERT OR REPLACE INTO idempotency_keys (idempotency_key, request_hash, response_body, created_at)
+            """INSERT OR IGNORE INTO idempotency_keys (idempotency_key, request_hash, response_body, created_at)
                VALUES (?, ?, ?, ?)""",
             (key, request_hash, response_body, now)
         )
+        if conn.execute("SELECT changes()").fetchone()[0] == 0:
+            row = conn.execute(
+                "SELECT * FROM idempotency_keys WHERE idempotency_key = ?",
+                (key,),
+            ).fetchone()
+            return dict(row) if row else None
+    return None
