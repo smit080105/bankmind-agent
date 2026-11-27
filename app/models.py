@@ -62,7 +62,12 @@ class EscalationReviewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     decision: str = Field(..., pattern="^(approve|reject|override)$")
-    reviewer_notes: str = Field(..., min_length=1, max_length=2000)
+    reviewer_notes: str = Field(
+        ...,
+        min_length=1,
+        max_length=2000,
+        pattern=r".*\S.*",
+    )
     overridden_terms: Optional[dict[str, float]] = Field(
         default=None,
         description="Terms overridden by underwriter",

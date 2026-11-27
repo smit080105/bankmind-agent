@@ -1147,8 +1147,14 @@ select option {
 
 @media (max-width: 860px) {
   .letterhead { padding: 16px 20px 0; }
-  .letterhead__inner { gap: 10px; }
+  .letterhead__inner {
+    gap: 10px;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
   .letterhead__meta { margin-left: 0; }
+  .api-key-form,
+  #entra-auth-controls { justify-self: end; }
   .ledger { grid-template-columns: 1fr; gap: 16px; }
   .page--statement { margin-top: 0; padding-top: 26px; border-top: 1px solid var(--rule); }
   .gutter { display: none; }

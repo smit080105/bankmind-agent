@@ -309,13 +309,23 @@ requestTypeGroup.addEventListener("click", (e) => {
 async function loadCustomers() {
   try {
     const customers = await requestJson("/customers");
+    const selectedCustomer = customerSelect.value;
+    customerSelect.replaceChildren(
+      textElement("option", "", "Choose a customer\u2026")
+    );
+    customerSelect.options[0].disabled = true;
+    customerSelect.options[0].selected = true;
     for (const c of customers) {
       const opt = document.createElement("option");
       opt.value = c.customer_id;
       opt.textContent = `${c.full_name} — ${c.customer_id} (${capitalize(c.tier)})`;
       customerSelect.appendChild(opt);
     }
+    if (Array.from(customerSelect.options).some((opt) => opt.value === selectedCustomer)) {
+      customerSelect.value = selectedCustomer;
+    }
   } catch (err) {
+    customerSelect.replaceChildren();
     const opt = document.createElement("option");
     opt.textContent = `Couldn't load customers: ${err.message}`;
     opt.disabled = true;
@@ -417,6 +427,7 @@ function renderDecision(decision) {
 async function submitRequest(payload) {
   showState("loading");
   submitBtn.disabled = true;
+  submitBtn.setAttribute("aria-busy", "true");
   submitBtn.textContent = "Routing…";
   try {
     const decision = await requestJson("/decide", {
@@ -433,6 +444,7 @@ async function submitRequest(payload) {
     showState("error");
   } finally {
     submitBtn.disabled = false;
+    submitBtn.removeAttribute("aria-busy");
     submitBtn.textContent = "Route to supervisor";
   }
 }
@@ -595,7 +607,13 @@ reviewForm.addEventListener("submit", async (e) => {
   }
 
   const decision = reviewDecisionInput.value;
-  const notes = document.getElementById("reviewer_notes").value;
+  const notes = document.getElementById("reviewer_notes").value.trim();
+  if (!notes) {
+    reviewError.textContent = "Enter a reviewer note or justification.";
+    reviewError.hidden = false;
+    document.getElementById("reviewer_notes").focus();
+    return;
+  }
   let overriddenTerms = null;
 
   if (decision === "override") {

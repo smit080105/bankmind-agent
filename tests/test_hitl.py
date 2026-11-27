@@ -52,6 +52,26 @@ class TestHITLEscalationWorkflow:
         assert response.status_code == 422
         assert get_escalations(status="pending")[0]["case_id"] == esc["case_id"]
 
+    def test_reviewer_notes_must_not_be_whitespace(self, monkeypatch, tmp_path):
+        db_path = tmp_path / "hitl_notes_test.db"
+        monkeypatch.setattr("app.database.DATABASE_PATH", db_path)
+        init_schema()
+        client = _client(monkeypatch)
+        esc = escalation_agent.escalate(
+            customer_id="CUST1005",
+            request_type="fee_waiver",
+            reasons=["Requested fee waiver exceeds standard authority."],
+            context={"fee_type": "maintenance", "amount": 120.0},
+        )
+
+        response = client.post(f"/api/escalations/{esc['case_id']}/review", json={
+            "decision": "reject",
+            "reviewer_notes": "   ",
+        }, headers=_AUTH_HEADERS)
+
+        assert response.status_code == 422
+        assert get_escalations(status="pending")[0]["case_id"] == esc["case_id"]
+
     def test_escalation_creates_pending_case(self, monkeypatch, tmp_path):
         db_path = tmp_path / "hitl_test.db"
         monkeypatch.setattr("app.database.DATABASE_PATH", db_path)
