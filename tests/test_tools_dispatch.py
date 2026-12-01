@@ -10,6 +10,10 @@ import json
 from app.database import get_action_ledger, get_conn, get_escalations
 from app.models import DecisionRequest, RequestType
 from app.tools import TOOLS, GEMINI_TOOLS, GROQ_TOOLS, dispatch
+from app.agents.supervisor_common import (
+    agent_for_tool,
+    customer_request_text,
+)
 
 
 class TestGroqToolConversion:
@@ -37,6 +41,27 @@ class TestGeminiToolConversion:
 
         anthropic_negotiate = next(t for t in TOOLS if t["name"] == "negotiate_loan_rate")
         assert anthropic_negotiate["input_schema"]["properties"]["evaluation"]["type"] == "object"
+
+
+class TestSupervisorRoutingMetadata:
+    def test_request_text_exposes_trusted_routing_fields(self):
+        request = DecisionRequest(
+            customer_id="CUST1001",
+            request_type=RequestType.RETENTION_OFFER,
+            customer_message="I am considering a full exit.",
+            requested_value=500,
+            closing_all_accounts=True,
+        )
+
+        text = customer_request_text(request)
+
+        assert "Request type: retention_offer" in text
+        assert "Extracted requested value: 500" in text
+        assert "Closing all accounts: True" in text
+
+    def test_retention_tools_map_to_specialist_agents(self):
+        assert agent_for_tool("check_retention_offer_policy") == "PolicyComplianceAgent"
+        assert agent_for_tool("negotiate_retention_offer") == "NegotiationAgent"
 
 
 class TestDispatch:
