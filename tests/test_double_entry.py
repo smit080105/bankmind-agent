@@ -61,3 +61,41 @@ class TestDoubleEntryLedger:
         debits = sum(r["debit"] for r in gl_rows)
         credits = sum(r["credit"] for r in gl_rows)
         assert debits == credits == 75.0
+
+    def test_fee_waiver_rolls_back_all_writes_if_audit_append_fails(
+        self, monkeypatch, tmp_path
+    ):
+        db_path = tmp_path / "rollback_test.db"
+        monkeypatch.setattr("app.database.DATABASE_PATH", db_path)
+        init_schema()
+
+        from app.database import get_conn
+        with get_conn() as conn:
+            conn.execute(
+                """INSERT INTO customers
+                   (customer_id, full_name, tier, credit_score, account_status,
+                    relationship_start_date, has_active_delinquency)
+                   VALUES ('CUST1001', 'Ananya Rao', 'gold', 742, 'active', '2018-01-01', 0)"""
+            )
+
+        def fail_audit(*args, **kwargs):
+            raise RuntimeError("simulated audit append failure")
+
+        monkeypatch.setattr(
+            "app.agents.execution_agent.db.record_action_on_conn",
+            fail_audit,
+        )
+
+        with pytest.raises(RuntimeError, match="simulated audit append failure"):
+            execution_agent.execute_fee_waiver("CUST1001", "overdraft", 75.0)
+
+        with get_conn() as conn:
+            assert conn.execute(
+                "SELECT COUNT(*) FROM fee_waiver_history"
+            ).fetchone()[0] == 0
+            assert conn.execute(
+                "SELECT COUNT(*) FROM general_ledger_entries"
+            ).fetchone()[0] == 0
+            assert conn.execute(
+                "SELECT COUNT(*) FROM action_ledger"
+            ).fetchone()[0] == 0

@@ -16,6 +16,28 @@ def _client(monkeypatch):
 
 
 class TestHITLEscalationWorkflow:
+    def test_idempotency_request_lifecycle_blocks_processing_duplicates(
+        self, monkeypatch, tmp_path
+    ):
+        from app.database import (
+            start_idempotency_request,
+            complete_idempotency_request,
+            init_schema,
+        )
+
+        db_path = tmp_path / "idempotency_lifecycle.db"
+        monkeypatch.setattr("app.database.DATABASE_PATH", db_path)
+        init_schema()
+
+        assert start_idempotency_request("scoped-key", "hash-a") == ("started", None)
+        assert start_idempotency_request("scoped-key", "hash-a")[0] == "processing"
+        assert start_idempotency_request("scoped-key", "hash-b")[0] == "conflict"
+
+        complete_idempotency_request("scoped-key", "hash-a", '{"status":"ok"}')
+        state, existing = start_idempotency_request("scoped-key", "hash-a")
+        assert state == "completed"
+        assert existing["response_body"] == '{"status":"ok"}'
+
     def test_escalation_can_only_be_resolved_once(self, monkeypatch, tmp_path):
         db_path = tmp_path / "hitl_once_test.db"
         monkeypatch.setattr("app.database.DATABASE_PATH", db_path)

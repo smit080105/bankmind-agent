@@ -9,6 +9,7 @@ these tests only check that main.py wires HTTP correctly around it.
 """
 import anyio
 import time
+import re
 import jwt
 from fastapi.testclient import TestClient
 import pytest
@@ -186,6 +187,17 @@ class TestDecideEndpoint:
         assert response.headers["X-Frame-Options"] == "DENY"
         assert response.headers["Content-Security-Policy"].startswith("default-src 'self'")
         assert response.headers["Cache-Control"] == "no-store"
+
+    def test_correlation_id_is_generated_and_returned(self, monkeypatch, tmp_path):
+        client = _client(monkeypatch, tmp_path)
+        generated = client.get("/api/health")
+        assert re.fullmatch(r"[A-Za-z0-9._-]{1,128}", generated.headers["X-Correlation-ID"])
+
+        supplied = client.get(
+            "/api/health",
+            headers={"X-Correlation-ID": "test-correlation-123"},
+        )
+        assert supplied.headers["X-Correlation-ID"] == "test-correlation-123"
 
     def test_oversized_customer_message_is_rejected(self, monkeypatch, tmp_path):
         client = _client(monkeypatch, tmp_path)

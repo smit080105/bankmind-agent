@@ -40,10 +40,14 @@ from app.database import (
     get_escalations,
     get_escalation_by_id,
     resolve_escalation,
+    resolve_escalation_atomically,
     get_action_ledger,
     get_general_ledger_entries,
     get_idempotency_record,
     save_idempotency_record,
+    start_idempotency_request,
+    complete_idempotency_request,
+    fail_idempotency_request,
 )
 from app.models import (
     Decision,
@@ -123,6 +127,10 @@ app.add_middleware(
 
 @app.middleware("http")
 async def protect_api_and_set_security_headers(request, call_next):
+    correlation_id = request.headers.get("X-Correlation-ID", "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", correlation_id):
+        correlation_id = uuid.uuid4().hex
+    request.state.correlation_id = correlation_id
     response = None
     public_api_paths = {"/api/health", "/api/auth/config"}
     if (
@@ -218,6 +226,14 @@ async def protect_api_and_set_security_headers(request, call_next):
             "max-age=31536000; includeSubDomains"
         )
     response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+    response.headers["X-Correlation-ID"] = correlation_id
+    logger.info(
+        "request_complete method=%s path=%s status=%s correlation_id=%s",
+        request.method,
+        request.url.path,
+        response.status_code,
+        correlation_id,
+    )
     return response
 
 
@@ -276,6 +292,7 @@ def decide(
 ):
     # 1. Check idempotency key if provided
     request_hash = ""
+    scoped_key = ""
     if idempotency_key:
         if not IDEMPOTENCY_KEY_PATTERN.fullmatch(idempotency_key):
             raise HTTPException(
@@ -287,38 +304,43 @@ def decide(
             f"{authorization}|{idempotency_key}".encode("utf-8")
         ).hexdigest()
         request_hash = hashlib.sha256(req.model_dump_json().encode("utf-8")).hexdigest()
-        cached = get_idempotency_record(scoped_key)
-        if cached:
-            if cached["request_hash"] != request_hash:
-                raise HTTPException(
-                    status_code=409,
-                    detail="Idempotency-Key was already used with a different request.",
-                )
+        idempotency_state, existing = start_idempotency_request(
+            scoped_key, request_hash
+        )
+        if idempotency_state == "conflict":
+            raise HTTPException(
+                status_code=409,
+                detail="Idempotency-Key was already used with a different request.",
+            )
+        if idempotency_state == "processing":
+            raise HTTPException(
+                status_code=409,
+                detail="The original request is still being processed.",
+            )
+        if idempotency_state == "completed":
             response.headers["X-Cache-Hit"] = "true"
-            return Decision.model_validate_json(cached["response_body"])
+            return Decision.model_validate_json(existing["response_body"])
 
     # 2. Execute decision via supervisor
     try:
         decision = supervisor.handle_request(req)
         # 3. Store idempotency record if requested
         if idempotency_key:
-            stored = save_idempotency_record(scoped_key, request_hash, decision.model_dump_json())
-            if stored:
-                if stored["request_hash"] != request_hash:
-                    raise HTTPException(
-                        status_code=409,
-                        detail="Idempotency-Key was already used with a different request.",
-                    )
-                response.headers["X-Cache-Hit"] = "true"
-                return Decision.model_validate_json(stored["response_body"])
+            complete_idempotency_request(
+                scoped_key, request_hash, decision.model_dump_json()
+            )
         return decision
     except RuntimeError as e:
+        if idempotency_key:
+            fail_idempotency_request(scoped_key, request_hash)
         logger.exception("Decision processing failed")
         raise HTTPException(
             status_code=503,
             detail="The decision service is temporarily unavailable. Check server configuration and logs.",
         ) from e
     except Exception as e:
+        if idempotency_key:
+            fail_idempotency_request(scoped_key, request_hash)
         logger.exception("Unhandled error in /api/decide")
         raise HTTPException(
             status_code=500,
@@ -398,46 +420,58 @@ def review_escalation(case_id: str, review: EscalationReviewRequest):
             detail="Overridden terms are only accepted for an override decision.",
         )
 
-    # Resolve escalation state in DB
-    updated = resolve_escalation(
+    def execute_reviewed_action(conn, reviewed_case, reviewer_decision, overridden_terms):
+        if reviewer_decision not in ("approve", "override"):
+            return None
+
+        customer_id = reviewed_case["customer_id"]
+        req_type = reviewed_case["request_type"]
+        context = reviewed_case["context"]
+        if req_type == "loan_rate_negotiation":
+            new_rate = terms.get(
+                "new_rate",
+                reviewed_case.get("requested_value") or context.get("requested_rate"),
+            )
+            if new_rate is not None:
+                return execution_agent.execute_loan_rate_change(
+                    customer_id, context.get("loan_id"), float(new_rate), conn=conn
+                )
+        if req_type == "fee_waiver":
+            fee_type = context.get("fee_type", "general")
+            amount = terms.get(
+                "waived_amount",
+                reviewed_case.get("requested_value") or context.get("amount", 0.0),
+            )
+            return execution_agent.execute_fee_waiver(
+                customer_id, fee_type, float(amount), conn=conn
+            )
+        if req_type == "credit_limit_increase":
+            return execution_agent.execute_credit_limit_change(
+                customer_id,
+                context.get("account_id"),
+                float(terms.get("new_limit", 50000.0)),
+                context.get("is_temporary", False),
+                conn=conn,
+            )
+        if req_type == "retention_offer":
+            credit_amount = terms.get(
+                "credit_amount",
+                reviewed_case.get("requested_value") or 1000.0,
+            )
+            return execution_agent.execute_retention_credit(
+                customer_id, float(credit_amount), conn=conn
+            )
+        return None
+
+    updated, execution_result = resolve_escalation_atomically(
         case_id=case_id,
         reviewer_decision=review.decision,
         reviewer_notes=review.reviewer_notes,
         overridden_terms=review.overridden_terms,
+        execute_callback=execute_reviewed_action,
     )
     if not updated:
         raise HTTPException(status_code=409, detail="This case has already been reviewed.")
-
-    # If approved or overridden, execute corresponding action
-    execution_result = None
-    customer_id = case["customer_id"]
-    req_type = case["request_type"]
-    context = case["context"]
-    if review.decision in ("approve", "override"):
-        if req_type == "loan_rate_negotiation":
-            new_rate = terms.get("new_rate", case.get("requested_value") or context.get("requested_rate"))
-            loan_id = context.get("loan_id")
-            if new_rate is not None:
-                execution_result = execution_agent.execute_loan_rate_change(
-                    customer_id, loan_id, float(new_rate)
-                )
-
-        elif req_type == "fee_waiver":
-            fee_type = context.get("fee_type", "general")
-            amount = terms.get("waived_amount", case.get("requested_value") or context.get("amount", 0.0))
-            execution_result = execution_agent.execute_fee_waiver(customer_id, fee_type, float(amount))
-
-        elif req_type == "credit_limit_increase":
-            account_id = context.get("account_id")
-            new_limit = terms.get("new_limit", 50000.0)
-            is_temp = context.get("is_temporary", False)
-            execution_result = execution_agent.execute_credit_limit_change(
-                customer_id, account_id, float(new_limit), is_temp
-            )
-
-        elif req_type == "retention_offer":
-            credit_amount = terms.get("credit_amount", case.get("requested_value") or 1000.0)
-            execution_result = execution_agent.execute_retention_credit(customer_id, float(credit_amount))
 
     return {
         "case": updated,

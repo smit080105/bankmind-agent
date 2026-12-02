@@ -98,7 +98,8 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
     idempotency_key TEXT PRIMARY KEY,
     request_hash TEXT NOT NULL,
     response_body TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'completed'
 );
 """
 
@@ -129,6 +130,15 @@ def init_schema():
             conn.execute("ALTER TABLE action_ledger ADD COLUMN prev_hash TEXT NOT NULL DEFAULT '0000000000000000000000000000000000000000000000000000000000000000'")
         if "record_hash" not in cols:
             conn.execute("ALTER TABLE action_ledger ADD COLUMN record_hash TEXT NOT NULL DEFAULT ''")
+        idempotency_cols = [
+            col["name"]
+            for col in conn.execute("PRAGMA table_info(idempotency_keys)").fetchall()
+        ]
+        if "status" not in idempotency_cols:
+            conn.execute(
+                "ALTER TABLE idempotency_keys "
+                "ADD COLUMN status TEXT NOT NULL DEFAULT 'completed'"
+            )
 
 
 def get_customer(customer_id: str) -> dict | None:
@@ -191,40 +201,56 @@ def record_fee_waiver(customer_id: str, fee_type: str, amount: float, waived_on:
         )
 
 
+def record_fee_waiver_on_conn(conn, customer_id: str, fee_type: str,
+                              amount: float, waived_on: str):
+    conn.execute(
+        """INSERT INTO fee_waiver_history (customer_id, fee_type, amount, waived_on)
+           VALUES (?, ?, ?, ?)""",
+        (customer_id, fee_type, amount, waived_on),
+    )
+
+
 def record_action(customer_id: str, action_type: str, details_json: str,
                    executed_on: str, outcome: str) -> dict:
     """Records an action in the cryptographic tamper-evident audit ledger."""
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        # Fetch the hash of the latest block to chain onto
-        row = conn.execute("SELECT record_hash FROM action_ledger ORDER BY id DESC LIMIT 1").fetchone()
-        prev_hash = row["record_hash"] if (row and row["record_hash"]) else audit.GENESIS_HASH
-
-        record_hash = audit.compute_record_hash(
-            prev_hash=prev_hash,
-            customer_id=customer_id,
-            action_type=action_type,
-            details_json=details_json,
-            executed_on=executed_on,
-            outcome=outcome,
+        return record_action_on_conn(
+            conn, customer_id, action_type, details_json, executed_on, outcome
         )
 
-        cur = conn.execute(
-            """INSERT INTO action_ledger
-               (customer_id, action_type, details, executed_on, outcome, prev_hash, record_hash)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (customer_id, action_type, details_json, executed_on, outcome, prev_hash, record_hash),
-        )
-        return {
-            "id": cur.lastrowid,
-            "customer_id": customer_id,
-            "action_type": action_type,
-            "details": details_json,
-            "executed_on": executed_on,
-            "outcome": outcome,
-            "prev_hash": prev_hash,
-            "record_hash": record_hash,
-        }
+
+def record_action_on_conn(conn, customer_id: str, action_type: str,
+                          details_json: str, executed_on: str, outcome: str) -> dict:
+    row = conn.execute(
+        "SELECT record_hash FROM action_ledger ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    prev_hash = row["record_hash"] if (row and row["record_hash"]) else audit.GENESIS_HASH
+
+    record_hash = audit.compute_record_hash(
+        prev_hash=prev_hash,
+        customer_id=customer_id,
+        action_type=action_type,
+        details_json=details_json,
+        executed_on=executed_on,
+        outcome=outcome,
+    )
+    cur = conn.execute(
+        """INSERT INTO action_ledger
+           (customer_id, action_type, details, executed_on, outcome, prev_hash, record_hash)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (customer_id, action_type, details_json, executed_on, outcome, prev_hash, record_hash),
+    )
+    return {
+        "id": cur.lastrowid,
+        "customer_id": customer_id,
+        "action_type": action_type,
+        "details": details_json,
+        "executed_on": executed_on,
+        "outcome": outcome,
+        "prev_hash": prev_hash,
+        "record_hash": record_hash,
+    }
 
 
 def get_action_ledger(limit: int | None = 50) -> list[dict]:
@@ -244,15 +270,23 @@ def get_action_ledger(limit: int | None = 50) -> list[dict]:
 
 def record_general_ledger_entry(tx_id: str, lines: list, description: str, timestamp: str):
     with get_conn() as conn:
-        for line in lines:
-            account = line.account if hasattr(line, "account") else line["account"]
-            debit = line.debit if hasattr(line, "debit") else line.get("debit", 0.0)
-            credit = line.credit if hasattr(line, "credit") else line.get("credit", 0.0)
-            conn.execute(
-                """INSERT INTO general_ledger_entries (transaction_id, account_name, debit, credit, timestamp, description)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
-                (tx_id, account, debit, credit, timestamp, description)
-            )
+        record_general_ledger_entry_on_conn(
+            conn, tx_id, lines, description, timestamp
+        )
+
+
+def record_general_ledger_entry_on_conn(conn, tx_id: str, lines: list,
+                                        description: str, timestamp: str):
+    for line in lines:
+        account = line.account if hasattr(line, "account") else line["account"]
+        debit = line.debit if hasattr(line, "debit") else line.get("debit", 0.0)
+        credit = line.credit if hasattr(line, "credit") else line.get("credit", 0.0)
+        conn.execute(
+            """INSERT INTO general_ledger_entries
+               (transaction_id, account_name, debit, credit, timestamp, description)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (tx_id, account, debit, credit, timestamp, description)
+        )
 
 
 def get_general_ledger_entries(tx_id: str | None = None) -> list[dict]:
@@ -338,6 +372,55 @@ def resolve_escalation(case_id: str, reviewer_decision: str, reviewer_notes: str
     return get_escalation_by_id(case_id)
 
 
+def resolve_escalation_atomically(case_id: str, reviewer_decision: str,
+                                  reviewer_notes: str,
+                                  overridden_terms: dict | None,
+                                  execute_callback):
+    now = datetime.datetime.now().isoformat()
+    terms_json = json.dumps(overridden_terms) if overridden_terms else None
+    status = (
+        "approved" if reviewer_decision == "approve"
+        else "overridden" if reviewer_decision == "override"
+        else "rejected"
+    )
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT * FROM escalation_queue WHERE case_id = ?",
+            (case_id,),
+        ).fetchone()
+        if not row or row["status"] != "pending":
+            return None, None
+
+        case = dict(row)
+        case["reasons"] = json.loads(case["reasons"]) if case["reasons"] else []
+        case["context"] = json.loads(case["context"]) if case["context"] else {}
+        case["overridden_terms"] = (
+            json.loads(case["overridden_terms"]) if case["overridden_terms"] else None
+        )
+
+        cur = conn.execute(
+            """UPDATE escalation_queue
+               SET status = ?, reviewer_decision = ?, reviewer_notes = ?,
+                   overridden_terms = ?, reviewed_at = ?
+               WHERE case_id = ? AND status = 'pending'""",
+            (status, reviewer_decision, reviewer_notes, terms_json, now, case_id),
+        )
+        if cur.rowcount == 0:
+            return None, None
+
+        execution_result = execute_callback(conn, case, reviewer_decision, overridden_terms)
+        updated = dict(case)
+        updated.update({
+            "status": status,
+            "reviewer_decision": reviewer_decision,
+            "reviewer_notes": reviewer_notes,
+            "overridden_terms": overridden_terms,
+            "reviewed_at": now,
+        })
+        return updated, execution_result
+
+
 # ---------------------------------------------------------------------------
 # Idempotency
 # ---------------------------------------------------------------------------
@@ -363,3 +446,57 @@ def save_idempotency_record(key: str, request_hash: str, response_body: str) -> 
             ).fetchone()
             return dict(row) if row else None
     return None
+
+
+def start_idempotency_request(key: str, request_hash: str) -> tuple[str, dict | None]:
+    now = datetime.datetime.now().isoformat()
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT * FROM idempotency_keys WHERE idempotency_key = ?",
+            (key,),
+        ).fetchone()
+        if row:
+            existing = dict(row)
+            if existing["request_hash"] != request_hash:
+                return "conflict", existing
+            if existing.get("status") == "processing":
+                return "processing", existing
+            return "completed", existing
+
+        conn.execute(
+            """INSERT INTO idempotency_keys
+               (idempotency_key, request_hash, response_body, created_at, status)
+               VALUES (?, ?, '', ?, 'processing')""",
+            (key, request_hash, now),
+        )
+        return "started", None
+
+
+def complete_idempotency_request(key: str, request_hash: str,
+                                 response_body: str) -> dict | None:
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        cur = conn.execute(
+            """UPDATE idempotency_keys
+               SET response_body = ?, status = 'completed'
+               WHERE idempotency_key = ? AND request_hash = ?""",
+            (response_body, key, request_hash),
+        )
+        if cur.rowcount == 0:
+            return None
+        row = conn.execute(
+            "SELECT * FROM idempotency_keys WHERE idempotency_key = ?",
+            (key,),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def fail_idempotency_request(key: str, request_hash: str):
+    with get_conn() as conn:
+        conn.execute(
+            """DELETE FROM idempotency_keys
+               WHERE idempotency_key = ? AND request_hash = ?
+                 AND status = 'processing'""",
+            (key, request_hash),
+        )

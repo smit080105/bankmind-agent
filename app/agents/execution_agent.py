@@ -13,10 +13,22 @@ from app import database as db
 from app.accounting import ledger
 
 
-def execute_loan_rate_change(customer_id: str, loan_id: str | None, new_rate: float) -> dict:
+def execute_loan_rate_change(customer_id: str, loan_id: str | None,
+                             new_rate: float, conn=None) -> dict:
     now = datetime.datetime.now().isoformat()
     details = {"loan_id": loan_id, "new_rate": new_rate}
-    record = db.record_action(customer_id, "loan_rate_change", json.dumps(details), now, "executed")
+    if conn is None:
+        with db.get_conn() as owned_conn:
+            owned_conn.execute("BEGIN IMMEDIATE")
+            record = db.record_action_on_conn(
+                owned_conn, customer_id, "loan_rate_change",
+                json.dumps(details), now, "executed"
+            )
+    else:
+        record = db.record_action_on_conn(
+            conn, customer_id, "loan_rate_change",
+            json.dumps(details), now, "executed"
+        )
     return {
         "status": "executed",
         "action": "loan_rate_change",
@@ -26,19 +38,12 @@ def execute_loan_rate_change(customer_id: str, loan_id: str | None, new_rate: fl
     }
 
 
-def execute_fee_waiver(customer_id: str, fee_type: str, amount: float) -> dict:
+def execute_fee_waiver(customer_id: str, fee_type: str, amount: float,
+                       conn=None) -> dict:
     now = datetime.datetime.now().isoformat()
     today = datetime.date.today().isoformat()
     tx_id = f"TX-WAIVER-{uuid.uuid4().hex[:8].upper()}"
-
-    # 1. Update customer fee waiver tracking
-    db.record_fee_waiver(customer_id, fee_type, amount, today)
-
-    # 2. Post balanced double-entry accounting journal
     journal_entry = ledger.create_fee_waiver_entry(tx_id, customer_id, fee_type, amount)
-    db.record_general_ledger_entry(tx_id, journal_entry.lines, journal_entry.description, now)
-
-    # 3. Log to cryptographically chained audit ledger
     details = {
         "fee_type": fee_type,
         "amount": amount,
@@ -47,7 +52,23 @@ def execute_fee_waiver(customer_id: str, fee_type: str, amount: float) -> dict:
             {"account": l.account, "debit": l.debit, "credit": l.credit} for l in journal_entry.lines
         ],
     }
-    record = db.record_action(customer_id, "fee_waiver", json.dumps(details), now, "executed")
+
+    def execute_on_conn(active_conn):
+        db.record_fee_waiver_on_conn(active_conn, customer_id, fee_type, amount, today)
+        db.record_general_ledger_entry_on_conn(
+            active_conn, tx_id, journal_entry.lines, journal_entry.description, now
+        )
+        return db.record_action_on_conn(
+            active_conn, customer_id, "fee_waiver",
+            json.dumps(details), now, "executed"
+        )
+
+    if conn is None:
+        with db.get_conn() as owned_conn:
+            owned_conn.execute("BEGIN IMMEDIATE")
+            record = execute_on_conn(owned_conn)
+    else:
+        record = execute_on_conn(conn)
 
     return {
         "status": "executed",
@@ -61,10 +82,22 @@ def execute_fee_waiver(customer_id: str, fee_type: str, amount: float) -> dict:
 
 
 def execute_credit_limit_change(customer_id: str, account_id: str | None,
-                                 new_limit: float, is_temporary: bool) -> dict:
+                                 new_limit: float, is_temporary: bool,
+                                 conn=None) -> dict:
     now = datetime.datetime.now().isoformat()
     details = {"account_id": account_id, "new_limit": new_limit, "is_temporary": is_temporary}
-    record = db.record_action(customer_id, "credit_limit_change", json.dumps(details), now, "executed")
+    if conn is None:
+        with db.get_conn() as owned_conn:
+            owned_conn.execute("BEGIN IMMEDIATE")
+            record = db.record_action_on_conn(
+                owned_conn, customer_id, "credit_limit_change",
+                json.dumps(details), now, "executed"
+            )
+    else:
+        record = db.record_action_on_conn(
+            conn, customer_id, "credit_limit_change",
+            json.dumps(details), now, "executed"
+        )
     return {
         "status": "executed",
         "action": "credit_limit_change",
@@ -74,15 +107,10 @@ def execute_credit_limit_change(customer_id: str, account_id: str | None,
     }
 
 
-def execute_retention_credit(customer_id: str, credit_amount: float) -> dict:
+def execute_retention_credit(customer_id: str, credit_amount: float, conn=None) -> dict:
     now = datetime.datetime.now().isoformat()
     tx_id = f"TX-RETENTION-{uuid.uuid4().hex[:8].upper()}"
-
-    # 1. Post balanced double-entry accounting journal
     journal_entry = ledger.create_retention_credit_entry(tx_id, customer_id, credit_amount)
-    db.record_general_ledger_entry(tx_id, journal_entry.lines, journal_entry.description, now)
-
-    # 2. Log to cryptographically chained audit ledger
     details = {
         "credit_amount": credit_amount,
         "transaction_id": tx_id,
@@ -90,7 +118,22 @@ def execute_retention_credit(customer_id: str, credit_amount: float) -> dict:
             {"account": l.account, "debit": l.debit, "credit": l.credit} for l in journal_entry.lines
         ],
     }
-    record = db.record_action(customer_id, "retention_credit", json.dumps(details), now, "executed")
+
+    def execute_on_conn(active_conn):
+        db.record_general_ledger_entry_on_conn(
+            active_conn, tx_id, journal_entry.lines, journal_entry.description, now
+        )
+        return db.record_action_on_conn(
+            active_conn, customer_id, "retention_credit",
+            json.dumps(details), now, "executed"
+        )
+
+    if conn is None:
+        with db.get_conn() as owned_conn:
+            owned_conn.execute("BEGIN IMMEDIATE")
+            record = execute_on_conn(owned_conn)
+    else:
+        record = execute_on_conn(conn)
 
     return {
         "status": "executed",
