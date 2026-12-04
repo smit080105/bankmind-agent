@@ -1,5 +1,10 @@
 # Changelog
 
+## Reliability and UX Improvements
+- Added a public database readiness endpoint (`/api/ready`) for container and orchestration probes.
+- Added unknown-customer validation before `/api/decide` starts LLM or idempotency processing.
+- Added a customer-message character counter and deterministic payload idempotency keys in the dashboard.
+
 ## Phase 3 — HITL & Audit Demonstration
 - **Pattern-based PII masking (`app/security/sanitizer.py`)**: Added reversible masking for selected identifier patterns before LLM processing. This is a demo safeguard, not comprehensive detection or PCI-DSS compliance.
 - **Tamper-evident audit chain (`app/security/audit.py`)**: Linked action records with SHA-256 hashes and added a verification endpoint (`/api/audit/verify`). The hash chain is not immutable or independently anchored.

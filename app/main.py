@@ -37,6 +37,7 @@ from app.config import (
 from app.database import (
     init_schema,
     get_conn,
+    get_customer,
     get_escalations,
     get_escalation_by_id,
     resolve_escalation,
@@ -132,7 +133,7 @@ async def protect_api_and_set_security_headers(request, call_next):
         correlation_id = uuid.uuid4().hex
     request.state.correlation_id = correlation_id
     response = None
-    public_api_paths = {"/api/health", "/api/auth/config"}
+    public_api_paths = {"/api/health", "/api/ready", "/api/auth/config"}
     if (
         request.url.path.startswith("/api/")
         and request.url.path not in public_api_paths
@@ -260,6 +261,21 @@ def health():
     return {"status": "ok"}
 
 
+@app.get("/api/ready")
+def readiness():
+    """Readiness probe for orchestration. Unlike /health, this verifies storage."""
+    try:
+        with get_conn() as conn:
+            conn.execute("SELECT 1").fetchone()
+        return {"status": "ready", "database": "connected"}
+    except Exception:
+        logger.exception("Readiness check could not connect to the database")
+        return JSONResponse(
+            status_code=503,
+            content={"status": "not_ready", "database": "unavailable"},
+        )
+
+
 @app.get("/api/auth/config")
 def auth_config():
     if AUTH_MODE == "entra":
@@ -290,6 +306,12 @@ def decide(
     response: Response,
     idempotency_key: Optional[str] = Header(None),
 ):
+    if not get_customer(req.customer_id):
+        raise HTTPException(
+            status_code=404,
+            detail=f"Customer '{req.customer_id}' was not found.",
+        )
+
     # 1. Check idempotency key if provided
     request_hash = ""
     scoped_key = ""

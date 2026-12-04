@@ -129,6 +129,7 @@ Open **http://localhost:8000/**.
 | `GET` | `/api/accounting/ledger` | Inspects balanced double-entry General Ledger journal records. |
 | `GET` | `/api/customers` | Populates customer selector. |
 | `GET` | `/api/health` | Health check endpoint. |
+| `GET` | `/api/ready` | Public database readiness check for orchestrators and container health checks. |
 
 ---
 

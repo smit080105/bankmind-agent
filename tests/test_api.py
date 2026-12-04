@@ -50,6 +50,15 @@ class TestHealthAndCustomers:
         assert response.status_code == 200
         assert response.json() == {"status": "ok"}
 
+    def test_readiness_verifies_database(self, monkeypatch, tmp_path):
+        client = _client(monkeypatch, tmp_path)
+        response = client.get("/api/ready")
+        assert response.status_code == 200
+        assert response.json() == {
+            "status": "ready",
+            "database": "connected",
+        }
+
     def test_local_auth_config_is_public(self, monkeypatch, tmp_path):
         client = _client(monkeypatch, tmp_path)
         response = client.get("/api/auth/config")
@@ -68,6 +77,18 @@ class TestHealthAndCustomers:
 
 
 class TestDecideEndpoint:
+    def test_unknown_customer_returns_not_found(self, monkeypatch, tmp_path):
+        client = _client(monkeypatch, tmp_path)
+
+        response = client.post("/api/decide", json={
+            "customer_id": "CUST-UNKNOWN",
+            "request_type": "fee_waiver",
+            "customer_message": "Please waive my fee.",
+        }, headers={"Authorization": f"Bearer {_TEST_API_KEY}"})
+
+        assert response.status_code == 404
+        assert response.json()["detail"] == "Customer 'CUST-UNKNOWN' was not found."
+
     def test_missing_llm_key_returns_safe_service_error(self, monkeypatch, tmp_path):
         """With no API key configured, /api/decide must fail with a clear,
         actionable message — not a blank 500. This is the exact bug class

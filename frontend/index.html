@@ -67,8 +67,11 @@
 
       <div class="field">
         <label for="customer_message">What the customer said</label>
-        <textarea id="customer_message" name="customer_message" rows="3" required
+        <textarea id="customer_message" name="customer_message" rows="3" required maxlength="4000"
           placeholder="e.g. I found a personal loan at 9.8% at another bank, can you match it?"></textarea>
+        <div class="field-meta">
+          <span id="customer-message-count" class="mono muted">0 / 4000</span>
+        </div>
       </div>
 
       <div class="field-row">

@@ -193,6 +193,12 @@ select:focus, input:focus, textarea:focus, button:focus-visible {
 }
 
 textarea { resize: vertical; min-height: 92px; font-family: var(--sans); }
+.field-meta {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 6px;
+  font-size: 0.75rem;
+}
 
 .field--checkbox { margin-bottom: 18px; }
 .checkbox-label {

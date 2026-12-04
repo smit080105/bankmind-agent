@@ -337,6 +337,30 @@ function capitalize(s) {
   return s ? s.charAt(0).toUpperCase() + s.slice(1) : s;
 }
 
+async function stableHash(value) {
+  if (window.crypto?.subtle) {
+    const bytes = new TextEncoder().encode(value);
+    const digest = await window.crypto.subtle.digest("SHA-256", bytes);
+    return Array.from(new Uint8Array(digest))
+      .map((byte) => byte.toString(16).padStart(2, "0"))
+      .join("");
+  }
+
+  let hash = 2166136261;
+  for (let i = 0; i < value.length; i += 1) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0");
+}
+
+const customerMessageInput = document.getElementById("customer_message");
+const customerMessageCount = document.getElementById("customer-message-count");
+customerMessageInput.addEventListener("input", () => {
+  customerMessageCount.textContent =
+    `${customerMessageInput.value.length.toLocaleString()} / 4000`;
+});
+
 function showState(state) {
   emptyEl.hidden = state !== "empty";
   loadingEl.hidden = state !== "loading";
@@ -430,13 +454,15 @@ async function submitRequest(payload) {
   submitBtn.setAttribute("aria-busy", "true");
   submitBtn.textContent = "Routing…";
   try {
+    const requestBody = JSON.stringify(payload);
+    const idempotencyKey = `IDEMP-${await stableHash(requestBody)}`;
     const decision = await requestJson("/decide", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Idempotency-Key": `IDEMP-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        "Idempotency-Key": idempotencyKey,
       },
-      body: JSON.stringify(payload),
+      body: requestBody,
     });
     renderDecision(decision);
   } catch (err) {
@@ -485,6 +511,8 @@ document.querySelectorAll(".samples__item").forEach((btn) => {
     document.getElementById("fee_type").value = sample.fee_type ?? "";
     document.getElementById("is_temporary").checked = !!sample.is_temporary;
     document.getElementById("closing_all_accounts").checked = !!sample.closing_all_accounts;
+    customerMessageCount.textContent =
+      `${customerMessageInput.value.length.toLocaleString()} / 4000`;
   });
 });
 
