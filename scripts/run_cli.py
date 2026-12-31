@@ -38,6 +38,7 @@ SAMPLE_REQUESTS = {
         customer_message="Can I get a temporary credit limit increase of 40% for a large purchase?",
         requested_value=40,
         account_id="ACC2002",
+        is_temporary=True,
     ),
     "5": DecisionRequest(
         customer_id="CUST1005",

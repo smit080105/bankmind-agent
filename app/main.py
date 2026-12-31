@@ -449,39 +449,43 @@ def review_escalation(case_id: str, review: EscalationReviewRequest):
         customer_id = reviewed_case["customer_id"]
         req_type = reviewed_case["request_type"]
         context = reviewed_case["context"]
-        if req_type == "loan_rate_negotiation":
-            new_rate = terms.get(
-                "new_rate",
-                reviewed_case.get("requested_value") or context.get("requested_rate"),
-            )
-            if new_rate is not None:
-                return execution_agent.execute_loan_rate_change(
-                    customer_id, context.get("loan_id"), float(new_rate), conn=conn
+        requested = reviewed_case.get("requested_value")
+
+        def approved_value(term_name, requested_term):
+            """Never invent terms: without a known value the reviewer must set one."""
+            value = terms.get(term_name, requested_term)
+            if value is None or value <= 0:
+                # Raising here rolls back the review, so the case stays pending.
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"This case has no usable requested terms. Use an override with a positive '{term_name}'.",
                 )
-        if req_type == "fee_waiver":
-            fee_type = context.get("fee_type", "general")
-            amount = terms.get(
-                "waived_amount",
-                reviewed_case.get("requested_value") or context.get("amount", 0.0),
+            return float(value)
+
+        if req_type == "loan_rate_negotiation":
+            return execution_agent.execute_loan_rate_change(
+                customer_id, context.get("loan_id"),
+                approved_value("new_rate", requested or context.get("requested_rate")),
+                conn=conn,
             )
+        if req_type == "fee_waiver":
             return execution_agent.execute_fee_waiver(
-                customer_id, fee_type, float(amount), conn=conn
+                customer_id, context.get("fee_type") or "general",
+                approved_value("waived_amount", requested or context.get("amount")),
+                conn=conn,
             )
         if req_type == "credit_limit_increase":
+            # requested_value is a percentage for this type, not a limit.
             return execution_agent.execute_credit_limit_change(
                 customer_id,
                 context.get("account_id"),
-                float(terms.get("new_limit", 50000.0)),
+                approved_value("new_limit", context.get("requested_new_limit")),
                 context.get("is_temporary", False),
                 conn=conn,
             )
         if req_type == "retention_offer":
-            credit_amount = terms.get(
-                "credit_amount",
-                reviewed_case.get("requested_value") or 1000.0,
-            )
             return execution_agent.execute_retention_credit(
-                customer_id, float(credit_amount), conn=conn
+                customer_id, approved_value("credit_amount", requested), conn=conn
             )
         return None
 

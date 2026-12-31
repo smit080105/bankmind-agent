@@ -370,6 +370,7 @@ function showState(state) {
 
 const AGENT_LABELS = {
   CustomerProfileAgent: "Customer profile",
+  FraudReviewAgent: "Fraud screen",
   PolicyComplianceAgent: "Policy check",
   NegotiationAgent: "Negotiation",
   ExecutionAgent: "Execution",
@@ -379,8 +380,8 @@ const AGENT_LABELS = {
 
 function renderDecision(decision) {
   const stampEl = document.getElementById("outcome-stamp");
-  stampEl.textContent = capitalize(decision.outcome);
-  const outcomes = new Set(["approved", "denied", "escalated", "pending"]);
+  stampEl.textContent = capitalize(decision.outcome.replace(/_/g, " "));
+  const outcomes = new Set(["approved", "denied", "escalated", "pending", "counter_offer", "needs_information"]);
   stampEl.className = `stamp${outcomes.has(decision.outcome) ? ` stamp--${decision.outcome}` : ""}`;
 
   document.getElementById("result-customer-name").textContent =

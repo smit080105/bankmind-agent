@@ -1,5 +1,16 @@
 # Changelog
 
+## Agent Reliability
+- Moved the agent loop into one shared module (`app/agents/decision_session.py`); the Groq, Gemini and Anthropic files are now thin adapters.
+- Policy checks, offers and execution use only the original request and database state (`app/agents/assessment.py`). Model-supplied amounts, IDs and evaluations are ignored.
+- Each request can execute or escalate at most once. An LLM failure after an action returns that action instead of a retryable error.
+- Every `escalated` outcome now has a tracked case, including when the agent hits its turn limit or stops early.
+- Added `counter_offer` and `needs_information` outcomes in place of a misleading `denied`.
+- Replies that state unsupported figures or claim an unperformed action are replaced with a standard message and noted in the trace.
+- The model only receives tools for the current request type, which reduces tokens per turn.
+- Fixed reviewer approval of credit increases, which set a hardcoded 50,000 limit. Cases without usable terms now require an override.
+- Loan requests must identify the loan, so the principal threshold can't be skipped.
+
 ## Reliability and UX Improvements
 - Added a public database readiness endpoint (`/api/ready`) for container and orchestration probes.
 - Added unknown-customer validation before `/api/decide` starts LLM or idempotency processing.

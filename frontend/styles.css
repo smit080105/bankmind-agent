@@ -1079,6 +1079,8 @@ select option {
 .stamp--approved { color: var(--teal); }
 .stamp--escalated { color: var(--brass-deep); }
 .stamp--denied { color: var(--brick); }
+.stamp--counter_offer,
+.stamp--needs_information { color: var(--brass-deep); }
 .stamp--pending { color: #c4cce1; }
 
 .ledger-hash-tag,

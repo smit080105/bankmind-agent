@@ -3,7 +3,8 @@
 Everything else in the app (`main.py`, `scripts/run_cli.py`) calls
 `supervisor.handle_request(req)` and never needs to know which LLM is behind
 it. Which provider is used is controlled by `LLM_PROVIDER` in `.env`:
-  - "gemini"    (default) — free tier, via google-genai.
+  - "groq"      (default) — free tier, via the Groq SDK.
+  - "gemini"    — free tier, via google-genai.
   - "anthropic" — needs paid API credits, via the Anthropic SDK.
 """
 from app.config import LLM_PROVIDER

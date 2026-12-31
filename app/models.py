@@ -24,7 +24,7 @@ class DecisionRequest(BaseModel):
         default=None,
         ge=0,
         le=100_000_000,
-        description="e.g. desired rate (8.5), fee amount to waive, requested credit limit increase, or retention credit amount."
+        description="e.g. desired rate (8.5), fee amount to waive, requested credit limit increase as a percentage (40), or retention credit amount."
     )
     loan_id: Optional[str] = Field(default=None, max_length=64)
     account_id: Optional[str] = Field(default=None, max_length=64)
@@ -48,7 +48,7 @@ class TraceStep(BaseModel):
 class Decision(BaseModel):
     customer_id: str
     request_type: RequestType
-    outcome: str            # "approved" | "denied" | "escalated"
+    outcome: str            # "approved" | "escalated" | "counter_offer" | "needs_information"
     terms: dict[str, Any] = Field(default_factory=dict)
     reasoning: str
     policy_citations: list[str] = Field(default_factory=list)
