@@ -16,8 +16,9 @@ def negotiate_loan_rate(evaluation: dict) -> dict:
     requested_rate = evaluation.get("requested_rate")
 
     if requested_rate is not None and requested_rate >= floor_rate:
-        # Customer's ask is within what we're allowed to give — give it to them.
-        offered_rate = requested_rate
+        # Customer's ask is within what we're allowed to give — give it to them,
+        # but never quote above the standard base rate.
+        offered_rate = min(requested_rate, evaluation["base_rate"])
     else:
         # Either no explicit ask, or ask is outside bounds (already caught above
         # if it required escalation) — offer the best rate we can.

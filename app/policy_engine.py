@@ -21,7 +21,7 @@ from app import database as db
 @functools.lru_cache(maxsize=None)
 def _load_policy(name: str) -> dict:
     path = Path(POLICY_DIR) / f"{name}.yaml"
-    with open(path, "r") as f:
+    with open(path, "r", encoding="utf-8") as f:
         return yaml.safe_load(f)
 
 

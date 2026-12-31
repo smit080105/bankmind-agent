@@ -80,7 +80,7 @@ class _PolicyIndex:
 def _load_chunks() -> list[RetrievedChunk]:
     chunks: list[RetrievedChunk] = []
     for path in sorted(Path(POLICY_DIR).glob("*.md")):
-        content = path.read_text()
+        content = path.read_text(encoding="utf-8")
         sections = re.split(r"\n(?=## )", content)
         for section in sections:
             section = section.strip()

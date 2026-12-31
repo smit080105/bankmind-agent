@@ -20,6 +20,7 @@ import json
 import math
 
 from app.agents import (
+    assessment,
     customer_profile_agent,
     policy_agent,
     negotiation_agent,
@@ -83,9 +84,9 @@ TOOLS = [
         "input_schema": {
             "type": "object",
             "properties": {
-                "evaluation": {"type": "object", "description": "The full object returned by check_loan_negotiation_policy."},
+                "evaluation": {"type": "object", "description": "Omit this. The server uses its own evaluation."},
             },
-            "required": ["evaluation"],
+            "required": [],
         },
     },
     {
@@ -98,7 +99,7 @@ TOOLS = [
                 "fee_type": {"type": "string", "description": "e.g. overdraft, late_payment, atm"},
                 "amount": {"type": "number"},
             },
-            "required": ["customer_id", "fee_type", "amount"],
+            "required": ["customer_id"],
         },
     },
     {
@@ -107,10 +108,10 @@ TOOLS = [
         "input_schema": {
             "type": "object",
             "properties": {
-                "evaluation": {"type": "object"},
+                "evaluation": {"type": "object", "description": "Omit this. The server uses its own evaluation."},
                 "requested_amount": {"type": "number"},
             },
-            "required": ["evaluation", "requested_amount"],
+            "required": [],
         },
     },
     {
@@ -124,7 +125,7 @@ TOOLS = [
                 "requested_increase_pct": {"type": "number"},
                 "is_temporary": {"type": "boolean"},
             },
-            "required": ["customer_id", "account_id", "requested_increase_pct", "is_temporary"],
+            "required": ["customer_id"],
         },
     },
     {
@@ -133,10 +134,10 @@ TOOLS = [
         "input_schema": {
             "type": "object",
             "properties": {
-                "evaluation": {"type": "object"},
+                "evaluation": {"type": "object", "description": "Omit this. The server uses its own evaluation."},
                 "current_limit": {"type": "number"},
             },
-            "required": ["evaluation", "current_limit"],
+            "required": [],
         },
     },
     {
@@ -168,17 +169,17 @@ TOOLS = [
         "input_schema": {
             "type": "object",
             "properties": {
-                "evaluation": {"type": "object"},
+                "evaluation": {"type": "object", "description": "Omit this. The server uses its own evaluation."},
             },
-            "required": ["evaluation"],
+            "required": [],
         },
     },
     {
         "name": "execute_action",
         "description": (
             "Execute an approved action and write it to the audit ledger. Only call "
-            "this after a negotiate_* tool has returned offer_possible=true and you "
-            "have decided to proceed."
+            "this after a negotiate_* tool has returned executable=true, and pass its "
+            "execute_params unchanged as params."
         ),
         "input_schema": {
             "type": "object",
@@ -281,6 +282,33 @@ def _build_groq_tools() -> list[dict]:
 GROQ_TOOLS = _build_groq_tools()
 
 
+_REQUEST_SCOPED_TOOLS = {
+    "check_loan_negotiation_policy": RequestType.LOAN_RATE_NEGOTIATION,
+    "negotiate_loan_rate": RequestType.LOAN_RATE_NEGOTIATION,
+    "check_fee_waiver_policy": RequestType.FEE_WAIVER,
+    "negotiate_fee_waiver": RequestType.FEE_WAIVER,
+    "check_credit_limit_policy": RequestType.CREDIT_LIMIT_INCREASE,
+    "negotiate_credit_limit": RequestType.CREDIT_LIMIT_INCREASE,
+    "check_retention_offer_policy": RequestType.RETENTION_OFFER,
+    "negotiate_retention_offer": RequestType.RETENTION_OFFER,
+}
+
+
+def tools_for_request(tools: list[dict], request: DecisionRequest) -> list[dict]:
+    """Drops tools that belong to other request types.
+
+    Dispatch would reject them anyway, and schemas are re-sent every turn, so
+    this saves tokens (Groq's free tier throttles on tokens per minute).
+    """
+    def name(tool):
+        return tool["function"]["name"] if "function" in tool else tool["name"]
+
+    return [
+        tool for tool in tools
+        if _REQUEST_SCOPED_TOOLS.get(name(tool), request.request_type) == request.request_type
+    ]
+
+
 def _decode_passthrough_fields(tool_name: str, tool_input: dict) -> dict:
     """If a pass-through object field arrived as a JSON string (Gemini), decode it."""
     fields = _PASSTHROUGH_OBJECT_FIELDS.get(tool_name, set())
@@ -328,20 +356,10 @@ def _dispatch_impl(
         and tool_input["customer_id"] != request.customer_id
     ):
         return {"error": "Tool call blocked: customer does not match the request."}
-    request_scoped_tools = {
-        "check_loan_negotiation_policy": RequestType.LOAN_RATE_NEGOTIATION,
-        "negotiate_loan_rate": RequestType.LOAN_RATE_NEGOTIATION,
-        "check_fee_waiver_policy": RequestType.FEE_WAIVER,
-        "negotiate_fee_waiver": RequestType.FEE_WAIVER,
-        "check_credit_limit_policy": RequestType.CREDIT_LIMIT_INCREASE,
-        "negotiate_credit_limit": RequestType.CREDIT_LIMIT_INCREASE,
-        "check_retention_offer_policy": RequestType.RETENTION_OFFER,
-        "negotiate_retention_offer": RequestType.RETENTION_OFFER,
-    }
     if (
         request is not None
-        and tool_name in request_scoped_tools
-        and request_scoped_tools[tool_name] != request.request_type
+        and tool_name in _REQUEST_SCOPED_TOOLS
+        and _REQUEST_SCOPED_TOOLS[tool_name] != request.request_type
     ):
         return {"error": "Tool call blocked: tool does not match the request type."}
     if (
@@ -358,6 +376,14 @@ def _dispatch_impl(
         if request is None:
             return {"error": "Fraud review blocked: trusted request context is missing."}
         return fraud_review_agent.review_request(request.customer_message)
+
+    if request is not None and tool_name in _REQUEST_SCOPED_TOOLS:
+        # Model-supplied amounts, IDs and evaluations are ignored here: the
+        # answer always reflects the original request and current data.
+        assessed = assessment.assess_request(request)
+        if tool_name.startswith("check_"):
+            return _policy_result(assessed)
+        return _negotiation_result(assessed)
 
     if tool_name == "check_loan_negotiation_policy":
         from app import database as db
@@ -419,6 +445,11 @@ def _dispatch_impl(
         customer_id = tool_input["customer_id"]
         return _execute_policy_checked(action_type, customer_id, params, request)
 
+    if tool_name == "escalate_case" and request is not None:
+        return escalate_request(
+            request, tool_input.get("reasons"), tool_input.get("context")
+        )
+
     if tool_name == "escalate_case":
         return escalation_agent.escalate(
             tool_input["customer_id"], tool_input["request_type"],
@@ -428,152 +459,126 @@ def _dispatch_impl(
     return {"error": f"unknown tool {tool_name}"}
 
 
+def _policy_result(assessed: dict) -> dict:
+    result = {
+        **assessed["evaluation"],
+        "within_agent_authority": assessed["status"] != "review",
+        "escalation_reasons": assessed["reasons"],
+        "missing_information": assessed["missing_information"],
+    }
+    result["next_step"] = {
+        "review": "Call escalate_case. Do not quote terms.",
+        "needs_information": "Ask the customer for missing_information. Do not escalate or execute.",
+        "offer": "Call the matching negotiate_* tool.",
+    }[assessed["status"]]
+    return result
+
+
+def _negotiation_result(assessed: dict) -> dict:
+    if assessed["status"] == "review":
+        return {"offer_possible": False, "reason": "; ".join(assessed["reasons"])}
+    if assessed["status"] == "needs_information":
+        return {
+            "offer_possible": False,
+            "reason": "Missing: " + ", ".join(assessed["missing_information"]),
+        }
+    result = {**assessed["offer"], "executable": assessed["executable"]}
+    if assessed["executable"]:
+        result["execute_params"] = assessed["params"]
+    else:
+        result["next_step"] = (
+            "These terms differ from the request. Present them as an offer the "
+            "customer can accept; do not call execute_action."
+        )
+    return result
+
+
+def escalate_request(
+    request: DecisionRequest,
+    reasons: list[str] | str | None = None,
+    agent_context: dict | None = None,
+) -> dict:
+    """Opens a case from trusted request facts; model input is only annotation."""
+    if isinstance(reasons, str):
+        reasons = [reasons]
+    assessed = assessment.assess_request(request)
+    all_reasons = list(dict.fromkeys(
+        assessed["reasons"] + [str(r) for r in reasons or []]
+    )) or ["The agent requested human review."]
+    context = assessment.escalation_context(request)
+    if assessed["fraud_review"]["requires_human_review"]:
+        context["fraud_review"] = assessed["fraud_review"]
+    if agent_context:
+        context["agent_notes"] = agent_context
+    return escalation_agent.escalate(
+        customer_id=request.customer_id,
+        request_type=request.request_type.value,
+        reasons=all_reasons,
+        context=context,
+    )
+
+
 def _execute_policy_checked(
     action_type: str,
     customer_id: str,
     params: dict,
     request: DecisionRequest,
 ) -> dict:
-    """Re-evaluates policy using trusted request fields immediately before execution."""
-    from app import database as db
-    from app import policy_engine
+    """Re-evaluates policy from trusted data immediately before execution.
 
-    action_requests = {
-        "loan_rate_change": RequestType.LOAN_RATE_NEGOTIATION,
-        "fee_waiver": RequestType.FEE_WAIVER,
-        "credit_limit_change": RequestType.CREDIT_LIMIT_INCREASE,
-        "retention_credit": RequestType.RETENTION_OFFER,
-    }
-    if action_type not in action_requests:
+    Only the exact terms the server computed can be executed, so the model can
+    neither exceed them nor quietly give the customer less.
+    """
+    if action_type not in assessment.ACTION_FOR_REQUEST.values():
         return {"error": f"Execution blocked: unsupported action '{action_type}'."}
-    if action_requests[action_type] != request.request_type:
+    if action_type != assessment.ACTION_FOR_REQUEST[request.request_type]:
         return {"error": "Execution blocked: action type does not match the request."}
     if customer_id != request.customer_id:
         return {"error": "Execution blocked: customer does not match the request."}
 
-    customer = db.get_customer(request.customer_id)
-    if not customer:
-        return {"error": "Execution blocked: customer was not found."}
-
-    fraud_review = fraud_review_agent.review_request(request.customer_message)
-    if fraud_review["requires_human_review"]:
-        reasons = [
-            "Fraud review screening flagged explicit control-evasion signals; "
-            "this is not a fraud finding."
-        ]
-        return escalation_agent.escalate(
-            customer_id=request.customer_id,
-            request_type=request.request_type.value,
-            reasons=reasons,
-            context={
-                "action_type": action_type,
-                "fraud_review": fraud_review,
-            },
-        )
-
-    def valid_number(value) -> bool:
-        return (
-            isinstance(value, (int, float))
-            and not isinstance(value, bool)
-            and math.isfinite(value)
-        )
-
-    def blocked(reasons: list[str]) -> dict:
-        return {"error": "Execution blocked by policy: " + "; ".join(reasons)}
+    assessed = assessment.assess_request(request)
+    if assessed["fraud_review"]["requires_human_review"]:
+        return escalate_request(request)
+    if assessed["status"] == "review":
+        return {"error": "Execution blocked by policy: " + "; ".join(assessed["reasons"])}
+    if assessed["status"] == "needs_information":
+        return {
+            "error": "Execution blocked: missing "
+            + ", ".join(assessed["missing_information"]) + "."
+        }
+    if not assessed["executable"]:
+        return {
+            "error": "Execution blocked: the available terms differ from the "
+            "request, so the customer must accept them first."
+        }
+    terms = assessed["params"]
+    if not _same_terms(params, terms):
+        return {
+            "error": "Execution blocked: params do not match the authorized terms.",
+            "authorized_params": terms,
+        }
 
     if action_type == "loan_rate_change":
-        if set(params) - {"loan_id", "new_rate"} or not valid_number(params.get("new_rate")):
-            return {"error": "Execution blocked: invalid loan rate parameters."}
-        if params.get("loan_id") != request.loan_id:
-            return {"error": "Execution blocked: loan ID does not match the request."}
-        loan = None
-        if request.loan_id:
-            loan = next(
-                (item for item in db.get_loans(request.customer_id)
-                 if item["loan_id"] == request.loan_id),
-                None,
-            )
-            if not loan:
-                return {"error": "Execution blocked: loan does not belong to this customer."}
-        evaluation = policy_engine.evaluate_loan_negotiation(
-            customer, loan, request.requested_value
-        )
-        new_rate = params["new_rate"]
-        upper_bound = request.requested_value
-        if upper_bound is None:
-            upper_bound = evaluation["floor_rate"]
-        if not evaluation["within_agent_authority"]:
-            return blocked(evaluation["escalation_reasons"])
-        if not evaluation["floor_rate"] <= new_rate <= min(upper_bound, evaluation["base_rate"]):
-            return {"error": "Execution blocked: loan rate is outside the authorized offer range."}
-        return execution_agent.execute_loan_rate_change(
-            customer_id, request.loan_id, new_rate
-        )
-
+        return execution_agent.execute_loan_rate_change(customer_id, **terms)
     if action_type == "fee_waiver":
-        if set(params) != {"fee_type", "amount"} or not valid_number(params.get("amount")):
-            return {"error": "Execution blocked: invalid fee waiver parameters."}
-        if (
-            not request.fee_type
-            or params["fee_type"] != request.fee_type
-            or request.requested_value is None
-            or params["amount"] > request.requested_value
-        ):
-            return {"error": "Execution blocked: fee terms do not match the request."}
-        evaluation = policy_engine.evaluate_fee_waiver(
-            customer, request.fee_type, request.requested_value
-        )
-        if not evaluation["within_agent_authority"]:
-            return blocked(evaluation["escalation_reasons"])
-        return execution_agent.execute_fee_waiver(
-            customer_id, request.fee_type, params["amount"]
-        )
-
+        return execution_agent.execute_fee_waiver(customer_id, **terms)
     if action_type == "credit_limit_change":
-        if set(params) != {"account_id", "new_limit", "is_temporary"}:
-            return {"error": "Execution blocked: invalid credit limit parameters."}
-        if (
-            not valid_number(params["new_limit"])
-            or not isinstance(params["is_temporary"], bool)
-            or request.account_id is None
-            or params["account_id"] != request.account_id
-            or params["is_temporary"] != request.is_temporary
-            or request.requested_value is None
-        ):
-            return {"error": "Execution blocked: credit limit terms do not match the request."}
-        account = next(
-            (item for item in db.get_accounts(request.customer_id)
-             if item["account_id"] == request.account_id),
-            None,
-        )
-        if not account or not valid_number(account.get("credit_limit")) or account["credit_limit"] <= 0:
-            return {"error": "Execution blocked: account or current limit is invalid."}
-        increase_pct = (
-            (params["new_limit"] / account["credit_limit"]) - 1
-        ) * 100
-        if not 0 <= increase_pct <= request.requested_value:
-            return {"error": "Execution blocked: credit limit exceeds the requested increase."}
-        evaluation = policy_engine.evaluate_credit_limit_increase(
-            customer, account, request.requested_value, request.is_temporary
-        )
-        if not evaluation["within_agent_authority"]:
-            return blocked(evaluation["escalation_reasons"])
-        return execution_agent.execute_credit_limit_change(
-            customer_id, request.account_id, params["new_limit"], request.is_temporary
-        )
+        return execution_agent.execute_credit_limit_change(customer_id, **terms)
+    return execution_agent.execute_retention_credit(customer_id, **terms)
 
-    if set(params) != {"credit_amount"} or not valid_number(params.get("credit_amount")):
-        return {"error": "Execution blocked: invalid retention credit parameters."}
-    if (
-        request.requested_value is None
-        or params["credit_amount"] > request.requested_value
-    ):
-        return {"error": "Execution blocked: retention terms do not match the request."}
-    evaluation = policy_engine.evaluate_retention_offer(
-        customer, request.requested_value, request.closing_all_accounts
-    )
-    if not evaluation["within_agent_authority"]:
-        return blocked(evaluation["escalation_reasons"])
-    return execution_agent.execute_retention_credit(
-        customer_id, params["credit_amount"]
-    )
+
+def _same_terms(params, terms: dict) -> bool:
+    if not isinstance(params, dict) or set(params) != set(terms):
+        return False
+    for key, expected in terms.items():
+        actual = params[key]
+        if isinstance(expected, (int, float)) and not isinstance(expected, bool):
+            if (
+                isinstance(actual, bool)
+                or not isinstance(actual, (int, float))
+                or not math.isclose(actual, expected, abs_tol=0.0005)
+            ):
+                return False
+        elif type(actual) is not type(expected) or actual != expected:
+            return False
+    return True

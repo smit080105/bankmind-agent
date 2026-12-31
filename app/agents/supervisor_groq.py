@@ -3,22 +3,74 @@
 Groq's API is OpenAI-compatible: tool calls come back as
 `message.tool_calls`, each with a `.function.arguments` string that must be
 JSON-decoded (unlike Anthropic, which hands back an already-parsed dict).
-Otherwise this loop is structurally identical to the Anthropic and Gemini
-implementations, which matters for auditability — all three providers must
-produce the same shape of reasoning trace.
+The agent loop itself is in `decision_session`.
 """
 import json
 
-from groq import Groq
+from groq import BadRequestError, Groq
 
-from app.config import GROQ_API_KEY, GROQ_MODEL
-from app.models import Decision, DecisionRequest, TraceStep
-from app.tools import GROQ_TOOLS, dispatch
+from app.agents.decision_session import ToolCall, run_agent
 from app.agents.supervisor_common import (
+    LLM_TIMEOUT_SECONDS,
     SYSTEM_PROMPT,
     customer_request_text,
-    agent_for_tool,
 )
+from app.config import GROQ_API_KEY, GROQ_MODEL
+from app.models import Decision, DecisionRequest
+from app.tools import GROQ_TOOLS, tools_for_request
+
+
+class _Conversation:
+    def __init__(self, client, req: DecisionRequest):
+        self.client = client
+        self.tools = tools_for_request(GROQ_TOOLS, req)
+        self.messages = [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": customer_request_text(req)},
+        ]
+
+    def _create(self):
+        return self.client.chat.completions.create(
+            model=GROQ_MODEL,
+            max_tokens=1500,
+            temperature=0.2,
+            messages=self.messages,
+            tools=self.tools,
+            tool_choice="auto",
+        )
+
+    def next_turn(self):
+        try:
+            response = self._create()
+        except BadRequestError as e:
+            # Groq rejects a malformed generated tool call with a 400, which
+            # the SDK doesn't retry. Sampling again usually fixes it.
+            if "tool_use_failed" not in str(e):
+                raise
+            response = self._create()
+        message = response.choices[0].message
+        # The assistant turn, including its tool_calls, must precede results.
+        self.messages.append(message.model_dump(exclude_unset=True))
+        return message.content or "", [_parse(c) for c in message.tool_calls or []]
+
+    def add_results(self, results):
+        for call, result in results:
+            self.messages.append({
+                "role": "tool",
+                "tool_call_id": call.id,
+                "content": json.dumps(result, default=str),
+            })
+
+
+def _parse(tool_call) -> ToolCall:
+    name = tool_call.function.name
+    try:
+        arguments = json.loads(tool_call.function.arguments or "{}") or {}
+    except json.JSONDecodeError as e:
+        return ToolCall(name, {}, tool_call.id, f"Malformed tool arguments JSON: {e}")
+    if not isinstance(arguments, dict):
+        return ToolCall(name, {}, tool_call.id, "Tool arguments must be a JSON object.")
+    return ToolCall(name, arguments, tool_call.id)
 
 
 def handle_request(req: DecisionRequest, max_turns: int = 8) -> Decision:
@@ -27,101 +79,5 @@ def handle_request(req: DecisionRequest, max_turns: int = 8) -> Decision:
             "GROQ_API_KEY is not set. Get a free key (no card required) at "
             "https://console.groq.com/keys and add it to .env."
         )
-
-    client = Groq(api_key=GROQ_API_KEY)
-    messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": customer_request_text(req)},
-    ]
-    trace: list[TraceStep] = []
-    citations: set[str] = set()
-    outcome = "denied"
-    terms: dict = {}
-    case_id = None
-    record_hash = None
-
-    for _ in range(max_turns):
-        response = client.chat.completions.create(
-            model=GROQ_MODEL,
-            max_tokens=1500,
-            messages=messages,
-            tools=GROQ_TOOLS,
-            tool_choice="auto",
-        )
-
-        message = response.choices[0].message
-        tool_calls = message.tool_calls or []
-
-        if not tool_calls:
-            final_text = message.content or "(no response text)"
-            return Decision(
-                customer_id=req.customer_id,
-                request_type=req.request_type,
-                outcome=outcome,
-                terms=terms,
-                reasoning=final_text,
-                policy_citations=sorted(citations),
-                trace=trace,
-                case_id=case_id,
-                record_hash=record_hash,
-                pii_redacted=True,
-            )
-
-        # Echo the assistant's turn (including its tool_calls) back into the
-        # conversation before appending tool results — required for
-        # multi-turn tool calling, same as the other two providers.
-        messages.append(message.model_dump(exclude_unset=True))
-
-        for tool_call in tool_calls:
-            try:
-                tool_input = json.loads(tool_call.function.arguments)
-            except json.JSONDecodeError as e:
-                tool_input = {}
-                result = {"error": f"Malformed tool arguments JSON: {e}"}
-            else:
-                result = dispatch(tool_call.function.name, tool_input, request=req)
-
-            trace.append(TraceStep(
-                agent=agent_for_tool(tool_call.function.name),
-                action=tool_call.function.name,
-                detail=json.dumps(tool_input)[:300],
-            ))
-
-            if tool_call.function.name == "escalate_case":
-                outcome = "escalated"
-                if isinstance(result, dict):
-                    case_id = result.get("case_id")
-                    record_hash = result.get("record_hash")
-            elif tool_call.function.name == "execute_action":
-                if isinstance(result, dict):
-                    if result.get("status") == "executed":
-                        outcome = "approved"
-                        terms = result
-                        record_hash = result.get("record_hash")
-                    elif result.get("status") == "escalated":
-                        outcome = "escalated"
-                        case_id = result.get("case_id")
-                        record_hash = result.get("record_hash")
-
-            if isinstance(result, dict) and result.get("citations"):
-                citations.update(result["citations"])
-
-            messages.append({
-                "role": "tool",
-                "tool_call_id": tool_call.id,
-                "content": json.dumps(result, default=str),
-            })
-
-    return Decision(
-        customer_id=req.customer_id,
-        request_type=req.request_type,
-        outcome="escalated",
-        terms=terms,
-        reasoning="Reached maximum reasoning turns without a resolved outcome; "
-                  "escalating for manual review as a safety fallback.",
-        policy_citations=sorted(citations),
-        trace=trace,
-        case_id=case_id,
-        record_hash=record_hash,
-        pii_redacted=True,
-    )
+    client = Groq(api_key=GROQ_API_KEY, timeout=LLM_TIMEOUT_SECONDS)
+    return run_agent(req, _Conversation(client, req), max_turns)

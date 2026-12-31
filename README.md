@@ -75,6 +75,17 @@ Customer Request (Web / API)
                                                 (Approve / Override / Reject + Auto-Execute)
 ```
 
+### Decision outcomes
+
+| Outcome | Meaning |
+| :--- | :--- |
+| `approved` | The requested terms were in policy and were executed. |
+| `counter_offer` | Policy allows different terms than requested. Nothing is executed; the customer accepts by sending a new request for those terms. |
+| `needs_information` | A required detail (such as the loan ID or fee amount) is missing. |
+| `escalated` | A human must decide. A case always exists in the review queue. |
+
+The outcome is settled by server code from recorded actions and trusted data, not from what the model says. A wording check also replaces replies that quote percentages, currency amounts or timeframes absent from the tool results, or that use common phrases claiming an unperformed action. It is pattern-based and won't catch every inaccurate statement.
+
 ### Core Architecture Highlights
 
 1. **Deterministic Policy Checks**: The LLM orchestrates tools; policy limits and eligibility decisions are evaluated by Python rules using YAML policy data in `data/policies/*.yaml`.
