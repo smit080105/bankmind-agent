@@ -10,11 +10,12 @@ import json
 import logging
 import re
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Optional
 
 import jwt
+from pydantic import ValidationError
 from fastapi import FastAPI, HTTPException, Header, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
@@ -51,11 +52,13 @@ from app.database import (
     fail_idempotency_request,
 )
 from app.models import (
+    ConversationReply,
     Decision,
     DecisionRequest,
     EscalationReviewRequest,
     AuditVerificationResponse,
 )
+from app import conversations
 from app.agents import supervisor, execution_agent
 from app.security import audit
 from app.security.entra import validate_entra_access_token
@@ -241,6 +244,8 @@ async def protect_api_and_set_security_headers(request, call_next):
 def _required_entra_roles(path: str, method: str) -> set[str]:
     if method == "POST" and path == "/api/decide":
         return {"BankMind.Operator"}
+    if method == "POST" and re.fullmatch(r"/api/conversations/[^/]+/(reply|accept)", path):
+        return {"BankMind.Operator"}
     if method == "POST" and re.fullmatch(r"/api/escalations/[^/]+/review", path):
         return {"BankMind.Reviewer"}
     if method == "GET" and path in {
@@ -345,7 +350,7 @@ def decide(
 
     # 2. Execute decision via supervisor
     try:
-        decision = supervisor.handle_request(req)
+        decision = conversations.remember(req, supervisor.handle_request(req))
         # 3. Store idempotency record if requested
         if idempotency_key:
             complete_idempotency_request(
@@ -368,6 +373,41 @@ def decide(
             status_code=500,
             detail="The decision could not be completed. Check server logs for details.",
         ) from e
+
+
+@contextmanager
+def _conversation_errors():
+    try:
+        yield
+    except conversations.ConversationNotFound as e:
+        raise HTTPException(status_code=404, detail="Conversation not found.") from e
+    except conversations.ConversationClosed as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
+    except ValidationError as e:
+        raise HTTPException(
+            status_code=422,
+            detail="This conversation is too long. Please start a new request.",
+        ) from e
+    except RuntimeError as e:
+        logger.exception("Conversation processing failed")
+        raise HTTPException(
+            status_code=503,
+            detail="The decision service is temporarily unavailable. Please try again.",
+        ) from e
+
+
+@app.post("/api/conversations/{conversation_id}/reply", response_model=Decision)
+def reply_to_conversation(conversation_id: str, body: ConversationReply):
+    """Continues a request that was waiting for missing details."""
+    with _conversation_errors():
+        return conversations.reply(conversation_id, body.message)
+
+
+@app.post("/api/conversations/{conversation_id}/accept", response_model=Decision)
+def accept_conversation_offer(conversation_id: str):
+    """Accepts the open counter-offer. Retrying returns the same result."""
+    with _conversation_errors():
+        return conversations.accept(conversation_id)
 
 
 # ---------------------------------------------------------------------------

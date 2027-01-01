@@ -11,6 +11,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def fast_throwaway_databases(monkeypatch):
+    """Skips disk flushes, which dominate the suite's run time."""
+    monkeypatch.setattr("app.database.SYNCHRONOUS", "OFF")
+
+
 @pytest.fixture
 def temp_db(tmp_path, monkeypatch):
     db_path = tmp_path / "test.db"

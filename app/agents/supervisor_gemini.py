@@ -16,21 +16,20 @@ from app.agents.decision_session import ToolCall, run_agent
 from app.agents.supervisor_common import (
     LLM_TIMEOUT_SECONDS,
     SYSTEM_PROMPT,
-    customer_request_text,
 )
 from app.config import GEMINI_API_KEY, GEMINI_MODEL, GEMINI_USE_VERTEX_EXPRESS
 from app.models import Decision, DecisionRequest
-from app.tools import GEMINI_TOOLS, tools_for_request
+from app.tools import GEMINI_TOOLS, action_tools
 
 
-def _build_tool(req: DecisionRequest) -> types.Tool:
+def _build_tool() -> types.Tool:
     declarations = [
         types.FunctionDeclaration(
             name=t["name"],
             description=t["description"],
             parameters=t["input_schema"],
         )
-        for t in tools_for_request(GEMINI_TOOLS, req)
+        for t in action_tools(GEMINI_TOOLS)
     ]
     return types.Tool(function_declarations=declarations)
 
@@ -42,17 +41,17 @@ def _json_safe(obj):
 
 
 class _Conversation:
-    def __init__(self, client, req: DecisionRequest):
+    def __init__(self, client, briefing: str, can_act: bool):
         self.client = client
         self.config = types.GenerateContentConfig(
             system_instruction=SYSTEM_PROMPT,
-            tools=[_build_tool(req)],
+            tools=[_build_tool()] if can_act else None,
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
         )
         self.contents: list[types.Content] = [
             types.Content(
                 role="user",
-                parts=[types.Part.from_text(text=customer_request_text(req))],
+                parts=[types.Part.from_text(text=briefing)],
             )
         ]
 
@@ -82,7 +81,7 @@ class _Conversation:
         ]))
 
 
-def handle_request(req: DecisionRequest, max_turns: int = 8) -> Decision:
+def handle_request(req: DecisionRequest, max_turns: int = 5) -> Decision:
     if not GEMINI_API_KEY:
         raise RuntimeError(
             "GEMINI_API_KEY is not set. Get a free key at "
@@ -93,4 +92,6 @@ def handle_request(req: DecisionRequest, max_turns: int = 8) -> Decision:
         vertexai=GEMINI_USE_VERTEX_EXPRESS,
         http_options=types.HttpOptions(timeout=LLM_TIMEOUT_SECONDS * 1000),
     )
-    return run_agent(req, _Conversation(client, req), max_turns)
+    return run_agent(
+        req, lambda briefing, can_act: _Conversation(client, briefing, can_act), max_turns
+    )

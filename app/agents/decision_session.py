@@ -1,7 +1,9 @@
 """The provider-independent agent loop.
 
-Each LLM provider only implements `Conversation`. Everything that affects the
-outcome lives here once, so all providers get the same guarantees:
+The server runs every read-only check up front and hands the model one
+briefing, so a request needs one model call, or two when there is an action to
+take. Each LLM provider only implements `Conversation`. Everything that affects
+the outcome lives here once, so all providers get the same guarantees:
 
   - At most one execution or escalation per request.
   - Every run ends in a state that is backed by records. "escalated" always
@@ -15,11 +17,12 @@ import json
 import logging
 import re
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
-from app.agents.assessment import assess_request
-from app.agents.supervisor_common import agent_for_tool
-from app.models import Decision, DecisionRequest, TraceStep
+from app import database as db
+from app.agents.assessment import ACTION_FOR_REQUEST, FRAUD_REVIEW_REASON, assess_request
+from app.agents.supervisor_common import agent_for_tool, customer_request_text
+from app.models import Decision, DecisionRequest, RequestType, TraceStep
 from app.security.sanitizer import PIISanitizer
 from app.tools import dispatch, escalate_request
 
@@ -42,8 +45,21 @@ class Conversation(Protocol):
         """Feeds tool results back for the following turn."""
 
 
-def run_agent(req: DecisionRequest, conversation: Conversation, max_turns: int) -> Decision:
+# Given the opening message and whether the model may act, starts a conversation.
+StartConversation = Callable[[str, bool], Conversation]
+
+_CHECKS = {
+    RequestType.LOAN_RATE_NEGOTIATION: ("check_loan_negotiation_policy", "negotiate_loan_rate"),
+    RequestType.FEE_WAIVER: ("check_fee_waiver_policy", "negotiate_fee_waiver"),
+    RequestType.CREDIT_LIMIT_INCREASE: ("check_credit_limit_policy", "negotiate_credit_limit"),
+    RequestType.RETENTION_OFFER: ("check_retention_offer_policy", "negotiate_retention_offer"),
+}
+
+
+def run_agent(req: DecisionRequest, start: StartConversation, max_turns: int) -> Decision:
     session = DecisionSession(req)
+    briefing, can_act = session.prepare()
+    conversation = start(briefing, can_act)
     for _ in range(max_turns):
         try:
             text, calls = conversation.next_turn()
@@ -52,6 +68,10 @@ def run_agent(req: DecisionRequest, conversation: Conversation, max_turns: int) 
                 # Nothing has been written, so the client can safely retry.
                 raise RuntimeError("The LLM provider call failed.") from e
             logger.exception("LLM failed after the request was resolved")
+            session.add_trace(
+                "SupervisorAgent", "provider_fallback",
+                "The model was unavailable, so the standard reply was sent.",
+            )
             return session.finish("")
         if not calls:
             return session.finish(text)
@@ -59,6 +79,21 @@ def run_agent(req: DecisionRequest, conversation: Conversation, max_turns: int) 
     return session.finish(
         "", stop_reason="The agent reached its turn limit without resolving the request."
     )
+
+
+def accept_offer(req: DecisionRequest) -> Decision:
+    """Executes terms the customer accepted. Needs no model: `req` asks for
+    exactly the offered terms, and policy is checked again before acting."""
+    session = DecisionSession(req)
+    session.add_trace("SupervisorAgent", "accept_offer", "The customer accepted the offer.")
+    assessed = assess_request(req)
+    if assessed["executable"]:
+        session.call_tool(ToolCall("execute_action", {
+            "customer_id": req.customer_id,
+            "action_type": ACTION_FOR_REQUEST[req.request_type],
+            "params": assessed["params"],
+        }))
+    return session.finish("")
 
 
 class DecisionSession:
@@ -78,6 +113,54 @@ class DecisionSession:
     def resolved(self) -> bool:
         return self.outcome is not None
 
+    def prepare(self) -> tuple[str, bool]:
+        """Runs the checks and returns (opening message, whether the model may act)."""
+        check, negotiate = _CHECKS[self.req.request_type]
+        customer_id = {"customer_id": self.req.customer_id}
+        self.call_tool(ToolCall("get_customer_profile", customer_id))
+        self.call_tool(ToolCall("review_fraud_risk", {}))
+        policy = self.call_tool(ToolCall(check, customer_id))
+
+        assessed = assess_request(self.req)
+        status = assessed["status"]
+        customer = db.get_customer(self.req.customer_id) or {}
+        briefing = {
+            "status": status,
+            "customer_name": customer.get("full_name"),
+        }
+        if self.req.request_type != RequestType.LOAN_RATE_NEGOTIATION:
+            briefing["currency"] = "INR (₹)"  # next to a rate it gives "9.5% INR"
+        if status == "review":
+            # Policy leaves no choice here, so don't wait for the model.
+            case = self.call_tool(ToolCall("escalate_case", {
+                **customer_id, "request_type": self.req.request_type.value, "reasons": [],
+            }))
+            if "error" in case:
+                raise RuntimeError("The review case could not be created.")
+            # Only the reasons that apply: given the whole policy, models cite
+            # rules this customer didn't break. A fraud flag is for reviewers.
+            briefing["reasons"] = [
+                "The request needs an additional check by a person."
+                if reason == FRAUD_REVIEW_REASON else reason
+                for reason in assessed["reasons"]
+            ]
+            briefing["case_id"] = case["case_id"]
+            briefing["review_time"] = case["handoff_packet"]["sla"]
+        elif status == "needs_information":
+            briefing["missing_information"] = assessed["missing_information"]
+        else:
+            briefing["policy_context"] = policy.get("policy_context")
+            briefing["offer"] = self.call_tool(ToolCall(negotiate, {}))
+            briefing["policy_facts"] = {
+                k: v for k, v in assessed["evaluation"].items()
+                if k not in ("policy_context", "citations", "escalation_reasons")
+            }
+        text = (
+            customer_request_text(self.req)
+            + "\n\nServer assessment:\n" + json.dumps(briefing, default=str)
+        )
+        return text, assessed["executable"]
+
     def call_tool(self, call: ToolCall) -> dict:
         if call.error:
             result = {"error": call.error}
@@ -93,21 +176,21 @@ class DecisionSession:
         detail = json.dumps(call.arguments, default=str)[:300]
         if result.get("error"):
             detail += f" -> {result['error']}"[:300]
-        self._add_trace(agent_for_tool(call.name), call.name, detail)
+        self.add_trace(agent_for_tool(call.name), call.name, detail)
         self.citations.update(result.get("citations") or [])
         self._evidence.append(json.dumps(result, default=str))
         return result
 
     def finish(self, text: str, stop_reason: str | None = None) -> Decision:
         """Settles the outcome from facts, then checks the wording against it."""
-        text = (text or "").strip()
+        text = (text or "").translate(_PLAIN_CHARACTERS).replace("**", "").strip()
         problem = None
         if not self.resolved and self._settle(stop_reason):
             problem = "it was written before the case was opened"
         elif text:
             problem = _wording_problem(text, self.outcome, " ".join(self._evidence))
         if text and problem:
-            self._add_trace(
+            self.add_trace(
                 "SupervisorAgent", "response_guardrail",
                 f"Replaced the drafted reply: {problem}.",
             )
@@ -147,7 +230,7 @@ class DecisionSession:
         if assessed["status"] == "offer" and not reasons:
             reasons = ["The agent ended without executing the available in-policy terms."]
         self._record(escalate_request(self.req, reasons))
-        self._add_trace(
+        self.add_trace(
             "EscalationAgent", "escalate_case",
             "Opened automatically because the agent left the request unresolved.",
         )
@@ -165,18 +248,14 @@ class DecisionSession:
             return
         self.record_hash = result.get("record_hash")
 
-    def _add_trace(self, agent: str, action: str, detail: str):
+    def add_trace(self, agent: str, action: str, detail: str):
         self.trace.append(TraceStep(agent=agent, action=action, detail=detail))
 
     def _unmask(self, text: str) -> str:
-        # Account IDs are already stored with the case. Other identifiers stay
-        # masked because this response is persisted for idempotent replays.
+        # Identifiers other than account IDs stay masked because this
+        # response is persisted for idempotent replays.
         _, tokens = PIISanitizer.sanitize(self.req.customer_message)
-        for token, original in tokens.items():
-            text = text.replace(
-                token, original if token.startswith("[ACCOUNT_") else "[redacted]"
-            )
-        return text
+        return PIISanitizer.restore_accounts(text, tokens)
 
     def _standard_reply(self) -> str:
         if self.outcome == "approved":
@@ -184,12 +263,12 @@ class DecisionSession:
         if self.outcome == "counter_offer":
             return (
                 "I can't offer exactly what you asked for, but I can offer "
-                f"{_describe(self.terms)}. Nothing has changed yet. If you'd like "
-                "to go ahead, please send a new request for these terms."
+                f"{_describe(self.terms)}. Nothing has changed yet. Would you "
+                "like to accept this offer?"
             )
         if self.outcome == "needs_information":
             missing = " and ".join(self.terms["missing_information"])
-            return f"I need a little more detail before I can help. Please provide {missing}."
+            return f"I need a little more detail before I can help. Please tell me {missing}."
         return (
             "Your request needs a decision from one of our specialists, so I've "
             f"passed it on for human review. Your case reference is {self.case_id}. "
@@ -202,10 +281,10 @@ def _describe(terms: dict) -> str:
         return f"a loan rate of {terms.get('new_rate', terms.get('offered_rate'))}%"
     if "new_limit" in terms:
         kind = "temporary" if terms.get("is_temporary") else "permanent"
-        return f"a {kind} credit limit of {terms['new_limit']:,.2f}"
+        return f"a {kind} credit limit of ₹{terms['new_limit']:,.2f}"
     if "credit_amount" in terms or "granted_credit" in terms:
-        return f"a credit of {terms.get('credit_amount', terms.get('granted_credit')):,.2f}"
-    return f"a fee waiver of {terms.get('amount', terms.get('waived_amount')):,.2f}"
+        return f"a credit of ₹{terms.get('credit_amount', terms.get('granted_credit')):,.2f}"
+    return f"a fee waiver of ₹{terms.get('amount', terms.get('waived_amount')):,.2f}"
 
 
 _NUMBER = r"\d[\d,]*(?:\.\d+)?"
@@ -220,18 +299,29 @@ _COMPLETION_CLAIM = re.compile(
     re.IGNORECASE,
 )
 
+# Models like typographic hyphens and spaces, which break copied case IDs.
+_PLAIN_CHARACTERS = {0x2010: "-", 0x2011: "-", 0x00A0: " ", 0x202F: " "}
+_NUMBER_WORDS = {
+    word: str(i) for i, word in enumerate(
+        "one two three four five six seven eight nine ten".split(), start=1)
+}
 _TIMEFRAME = re.compile(
-    r"\b(\d+)[\s-]+((?:business|working)[\s-]+)?(hour|day|week)s?\b", re.IGNORECASE
+    rf"\b(\d+|{'|'.join(_NUMBER_WORDS)})[\s-]+((?:business|working)[\s-]+)?(hour|day|week)s?\b", re.IGNORECASE
 )
 
 
 def _timeframes(text: str) -> set[tuple[str, bool, str]]:
-    return {(m[1], bool(m[2]), m[3].lower()) for m in _TIMEFRAME.finditer(text)}
+    return {
+        (_NUMBER_WORDS.get(m[1].lower(), m[1]), bool(m[2]), m[3].lower())
+        for m in _TIMEFRAME.finditer(text)
+    }
 
 
 def _wording_problem(text: str, outcome: str, evidence: str) -> str | None:
     if outcome != "approved" and _COMPLETION_CLAIM.search(text.replace("’", "'")):
         return "it described an action that has not happened"
+    if re.search(r"[$€£]\s*\d", text):
+        return "it used the wrong currency"
     known = {float(n.replace(",", "")) for n in re.findall(_NUMBER, evidence)}
     for match in _CLAIMED_FIGURE.finditer(text):
         figure = float((match[1] or match[2]).replace(",", ""))

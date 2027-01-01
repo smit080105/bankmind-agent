@@ -178,7 +178,7 @@ TOOLS = [
         "name": "execute_action",
         "description": (
             "Execute an approved action and write it to the audit ledger. Only call "
-            "this after a negotiate_* tool has returned executable=true, and pass its "
+            "this when the offer has executable=true, and pass its "
             "execute_params unchanged as params."
         ),
         "input_schema": {
@@ -206,7 +206,7 @@ TOOLS = [
         "name": "escalate_case",
         "description": (
             "Escalate this case to a human because it falls outside agent authority. "
-            "Call this whenever a check_*_policy tool returned within_agent_authority=false."
+            "Use only when a specific concern means a human should decide."
         ),
         "input_schema": {
             "type": "object",
@@ -294,19 +294,15 @@ _REQUEST_SCOPED_TOOLS = {
 }
 
 
-def tools_for_request(tools: list[dict], request: DecisionRequest) -> list[dict]:
-    """Drops tools that belong to other request types.
+def action_tools(tools: list[dict]) -> list[dict]:
+    """The only tools a model needs: the server runs every read-only check.
 
-    Dispatch would reject them anyway, and schemas are re-sent every turn, so
-    this saves tokens (Groq's free tier throttles on tokens per minute).
+    Schemas are re-sent on each call, so a short list also saves tokens.
     """
     def name(tool):
         return tool["function"]["name"] if "function" in tool else tool["name"]
 
-    return [
-        tool for tool in tools
-        if _REQUEST_SCOPED_TOOLS.get(name(tool), request.request_type) == request.request_type
-    ]
+    return [tool for tool in tools if name(tool) in ("execute_action", "escalate_case")]
 
 
 def _decode_passthrough_fields(tool_name: str, tool_input: dict) -> dict:

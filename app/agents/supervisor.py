@@ -11,7 +11,7 @@ from app.config import LLM_PROVIDER
 from app.models import Decision, DecisionRequest
 
 
-def handle_request(req: DecisionRequest, max_turns: int = 8) -> Decision:
+def handle_request(req: DecisionRequest, max_turns: int = 5) -> Decision:
     if LLM_PROVIDER == "anthropic":
         from app.agents import supervisor_anthropic
         return supervisor_anthropic.handle_request(req, max_turns=max_turns)

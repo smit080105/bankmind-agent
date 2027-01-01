@@ -70,3 +70,19 @@ class PIISanitizer:
         for token, original in token_map.items():
             restored = restored.replace(token, original)
         return restored
+
+    @classmethod
+    def redact(cls, text: str) -> str:
+        """Irreversibly masks PII for storage. Account IDs are kept: they are
+        internal identifiers already stored with the customer's records."""
+        sanitized, token_map = cls.sanitize(text)
+        return cls.restore_accounts(sanitized, token_map)
+
+    @classmethod
+    def restore_accounts(cls, text: str, token_map: Dict[str, str]) -> str:
+        """Restores account IDs and replaces every other token."""
+        for token, original in token_map.items():
+            text = text.replace(
+                token, original if token.startswith("[ACCOUNT_") else "[redacted]"
+            )
+        return text

@@ -160,6 +160,20 @@
         <p id="result-reasoning" class="prose"></p>
       </section>
 
+      <section class="statement-section" id="offer-section" hidden>
+        <button type="button" class="submit" id="accept-offer-btn">Accept offer</button>
+      </section>
+
+      <form class="statement-section" id="reply-form" hidden>
+        <div class="field">
+          <label for="reply-message">Customer's reply</label>
+          <textarea id="reply-message" rows="2" required maxlength="1000"></textarea>
+        </div>
+        <button type="submit" class="submit" id="reply-btn">Send reply</button>
+      </form>
+
+      <p id="conversation-error" class="field-error" role="alert" hidden></p>
+
       <section class="statement-section" id="terms-section" hidden>
         <h2>Terms</h2>
         <dl id="terms-list" class="terms"></dl>

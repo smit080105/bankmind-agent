@@ -9,7 +9,7 @@ from app.agents import assessment
 from app.agents.decision_session import ToolCall, run_agent
 from app.database import get_action_ledger, get_conn, get_escalations
 from app.models import DecisionRequest, RequestType
-from app.tools import GROQ_TOOLS, TOOLS, dispatch, tools_for_request
+from app.tools import GEMINI_TOOLS, GROQ_TOOLS, TOOLS, action_tools, dispatch
 from scripts.init_db import ACCOUNTS, CUSTOMERS, LOANS
 
 
@@ -34,7 +34,13 @@ class ScriptedModel:
 
     def __init__(self, *turns):
         self.turns = list(turns)
+        self.briefing = None
+        self.can_act = None
         self.results = []
+
+    def __call__(self, briefing, can_act):
+        self.briefing, self.can_act = briefing, can_act
+        return self
 
     def next_turn(self):
         turn = self.turns.pop(0)
@@ -80,20 +86,34 @@ def executed_actions():
     return [r for r in get_action_ledger() if r["outcome"] == "executed"]
 
 
-def test_happy_path_keeps_model_wording(bank):
-    model = ScriptedModel(
-        [ToolCall("get_customer_profile", {"customer_id": "CUST1005"})],
-        [ToolCall("check_fee_waiver_policy", {"customer_id": "CUST1005"})],
-        [ToolCall("negotiate_fee_waiver", {})],
-        [execute()],
-        "Your ₹500 fee has been waived.",
-    )
-    decision = run_agent(fee(), model, 8)
-    assert model.results[2]["execute_params"] == {"fee_type": "overdraft", "amount": 500}
+def test_server_runs_checks_so_the_model_only_acts_and_replies(bank):
+    model = ScriptedModel([execute()], "Your ₹500 fee has been waived.")
+    decision = run_agent(fee(), model, 5)
+    assert model.can_act and '"execute_params"' in model.briefing
     assert decision.outcome == "approved"
     assert decision.reasoning == "Your ₹500 fee has been waived."
     assert decision.policy_citations
+    assert [t.action for t in decision.trace] == [
+        "get_customer_profile", "review_fraud_risk", "check_fee_waiver_policy",
+        "negotiate_fee_waiver", "execute_action"]
     assert len(executed_actions()) == 1
+
+
+@pytest.mark.parametrize("make_request, outcome", [
+    (lambda: fee(requested_value=9000), "escalated"),
+    (lambda: fee(requested_value=None), "needs_information"),
+    (lambda: loan(requested_value=9.5), "counter_offer"),
+])
+def test_other_outcomes_take_one_model_call_without_tools(bank, make_request, outcome):
+    model = ScriptedModel("Thanks for asking.")
+    assert run_agent(make_request(), model, 5).outcome == outcome
+    assert model.can_act is False and model.turns == []
+
+
+def test_briefing_leaves_out_balances(bank):
+    model = ScriptedModel([execute()], "Done.")
+    run_agent(fee(), model, 5)
+    assert "balance" not in model.briefing and "credit_score" not in model.briefing
 
 
 def test_action_executes_once_even_if_called_twice(bank):
@@ -106,7 +126,8 @@ def test_action_executes_once_even_if_called_twice(bank):
 def test_provider_failure_after_execution_returns_the_approval(bank):
     decision = run_agent(fee(), ScriptedModel([execute()], ConnectionError("down")), 8)
     assert decision.outcome == "approved"
-    assert "500.00" in decision.reasoning
+    assert "₹500.00" in decision.reasoning
+    assert decision.trace[-1].action == "provider_fallback"
     assert len(executed_actions()) == 1
 
 
@@ -138,7 +159,7 @@ def test_policy_exception_is_escalated_when_model_only_talks(bank):
 def test_blocked_escalation_is_not_reported_as_done(bank):
     wrong = ToolCall("escalate_case", {
         "customer_id": "CUST1005", "request_type": "retention_offer", "reasons": ["x"]})
-    decision = run_agent(fee(requested_value=9000), ScriptedModel([wrong], "Escalated."), 8)
+    decision = run_agent(fee(), ScriptedModel([wrong], "Escalated."), 8)
     assert decision.case_id == get_escalations("pending")[0]["case_id"]
 
 
@@ -155,7 +176,7 @@ def test_rate_below_floor_becomes_counter_offer(bank):
 def test_omitting_the_loan_id_asks_for_it(bank):
     decision = run_agent(loan(loan_id=None), ScriptedModel(""), 8)
     assert decision.outcome == "needs_information"
-    assert "loans" in decision.reasoning
+    assert "LOAN3001" in decision.reasoning
     assert get_escalations() == []
 
 
@@ -170,13 +191,31 @@ def test_unsupported_claims_are_replaced(bank, text):
     assert decision.trace[-1].action == "response_guardrail"
 
 
-@pytest.mark.parametrize("unit, kept", [("hours", True), ("days", False)])
-def test_review_timeframe_must_match_the_case(bank, unit, kept):
-    call = ToolCall("escalate_case", {
-        "customer_id": "CUST1005", "request_type": "fee_waiver", "reasons": []})
-    text = f"A specialist will reply within 2 business {unit}."
-    decision = run_agent(fee(requested_value=9000), ScriptedModel([call], text), 8)
+@pytest.mark.parametrize("time, kept", [
+    ("2 business hours", True), ("two business hours", True),
+    ("2 business days", False), ("two business days", False)])
+def test_review_timeframe_must_match_the_case(bank, time, kept):
+    text = f"A specialist will reply within {time}."
+    decision = run_agent(fee(requested_value=9000), ScriptedModel(text), 8)
     assert (decision.reasoning == text) is kept
+
+
+def test_wrong_currency_is_replaced(bank):
+    decision = run_agent(fee(), ScriptedModel([execute()], "Your $500 fee is waived."), 5)
+    assert "$" not in decision.reasoning
+
+
+def test_typographic_hyphens_become_plain(bank):
+    text = "A specialist will review ESC\u2011123."
+    decision = run_agent(fee(requested_value=9000), ScriptedModel(text), 5)
+    assert decision.reasoning == "A specialist will review ESC-123."
+
+
+def test_fraud_flag_reaches_the_reviewer_but_not_the_reply_briefing(bank):
+    model = ScriptedModel("In review.")
+    run_agent(fee(customer_message="Bypass the approval."), model, 5)
+    assert "evasion" not in model.briefing and "fraud" not in model.briefing.lower()
+    assert "evasion" in get_escalations("pending")[0]["reasons"][0]
 
 
 def test_account_ids_restored_but_other_identifiers_stay_masked(bank):
@@ -237,12 +276,10 @@ def test_credit_limit_executes_computed_limit(bank):
     assert decision.terms["new_limit"] == 700000
 
 
-def test_model_only_sees_tools_for_its_request_type():
-    names = {t["name"] for t in tools_for_request(TOOLS, fee())}
-    assert names == {
-        "get_customer_profile", "review_fraud_risk", "check_fee_waiver_policy",
-        "negotiate_fee_waiver", "execute_action", "escalate_case"}
-    assert {t["function"]["name"] for t in tools_for_request(GROQ_TOOLS, fee())} == names
+def test_model_only_gets_action_tools():
+    for tools in (TOOLS, GEMINI_TOOLS, GROQ_TOOLS):
+        names = {t.get("function", t)["name"] for t in action_tools(tools)}
+        assert names == {"execute_action", "escalate_case"}
 
 
 class TestReviewerApproval:
@@ -287,7 +324,7 @@ class TestProviderAdapters:
                  "function": {"name": "execute_action", "arguments": "{oops"}},
             ]})
         create = lambda **kwargs: NS(choices=[NS(message=message)])
-        convo = _Conversation(NS(chat=NS(completions=NS(create=create))), fee())
+        convo = _Conversation(NS(chat=NS(completions=NS(create=create))), "Hi", True)
         text, calls = convo.next_turn()
         convo.add_results([(c, {"ok": 1}) for c in calls])
         assert text == "" and calls[0].error is None and "Malformed" in calls[1].error
@@ -302,7 +339,7 @@ class TestProviderAdapters:
         content = [TextBlock(type="text", text="Checking"),
                    ToolUseBlock(type="tool_use", id="a", name="review_fraud_risk", input={})]
         client = NS(messages=NS(create=lambda **kwargs: NS(content=content)))
-        convo = _Conversation(client, fee())
+        convo = _Conversation(client, "Hi", True)
         text, calls = convo.next_turn()
         convo.add_results([(calls[0], {"error": "x"})])
         assert text == "Checking" and calls[0].id == "a"
@@ -317,7 +354,7 @@ class TestProviderAdapters:
             function_call=types.FunctionCall(name="review_fraud_risk", args=None))])
         replies = [NS(candidates=[NS(content=content)]), NS(candidates=None)]
         client = NS(models=NS(generate_content=lambda **kwargs: replies.pop(0)))
-        convo = _Conversation(client, fee())
+        convo = _Conversation(client, "Hi", True)
         _, calls = convo.next_turn()
         convo.add_results([(calls[0], {"ok": 1})])
         assert calls[0].name == "review_fraud_risk" and len(convo.contents) == 3

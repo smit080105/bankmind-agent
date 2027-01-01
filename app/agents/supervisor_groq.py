@@ -13,20 +13,21 @@ from app.agents.decision_session import ToolCall, run_agent
 from app.agents.supervisor_common import (
     LLM_TIMEOUT_SECONDS,
     SYSTEM_PROMPT,
-    customer_request_text,
 )
 from app.config import GROQ_API_KEY, GROQ_MODEL
 from app.models import Decision, DecisionRequest
-from app.tools import GROQ_TOOLS, tools_for_request
+from app.tools import GROQ_TOOLS, action_tools
 
 
 class _Conversation:
-    def __init__(self, client, req: DecisionRequest):
+    def __init__(self, client, briefing: str, can_act: bool):
         self.client = client
-        self.tools = tools_for_request(GROQ_TOOLS, req)
+        self.tool_args = (
+            {"tools": action_tools(GROQ_TOOLS), "tool_choice": "auto"} if can_act else {}
+        )
         self.messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": customer_request_text(req)},
+            {"role": "user", "content": briefing},
         ]
 
     def _create(self):
@@ -35,8 +36,7 @@ class _Conversation:
             max_tokens=1500,
             temperature=0.2,
             messages=self.messages,
-            tools=self.tools,
-            tool_choice="auto",
+            **self.tool_args,
         )
 
     def next_turn(self):
@@ -73,11 +73,13 @@ def _parse(tool_call) -> ToolCall:
     return ToolCall(name, arguments, tool_call.id)
 
 
-def handle_request(req: DecisionRequest, max_turns: int = 8) -> Decision:
+def handle_request(req: DecisionRequest, max_turns: int = 5) -> Decision:
     if not GROQ_API_KEY:
         raise RuntimeError(
             "GROQ_API_KEY is not set. Get a free key (no card required) at "
             "https://console.groq.com/keys and add it to .env."
         )
     client = Groq(api_key=GROQ_API_KEY, timeout=LLM_TIMEOUT_SECONDS)
-    return run_agent(req, _Conversation(client, req), max_turns)
+    return run_agent(
+        req, lambda briefing, can_act: _Conversation(client, briefing, can_act), max_turns
+    )
