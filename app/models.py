@@ -53,9 +53,16 @@ class Decision(BaseModel):
     reasoning: str
     policy_citations: list[str] = Field(default_factory=list)
     trace: list[TraceStep] = Field(default_factory=list)
+    conversation_id: Optional[str] = Field(default=None, description="Set while the customer can reply or accept an offer")
     case_id: Optional[str] = Field(default=None, description="Tracked case ID if escalated to HITL queue")
     record_hash: Optional[str] = Field(default=None, description="Cryptographic SHA-256 ledger hash for audit integrity")
     pii_redacted: bool = Field(default=False, description="Whether sensitive PII was masked before LLM processing")
+
+
+class ConversationReply(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    message: str = Field(..., min_length=1, max_length=1000, pattern=r".*\S.*")
 
 
 class EscalationReviewRequest(BaseModel):

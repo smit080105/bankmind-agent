@@ -101,7 +101,21 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
     created_at TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'completed'
 );
+
+CREATE TABLE IF NOT EXISTS conversations (
+    conversation_id TEXT PRIMARY KEY,
+    request TEXT NOT NULL,           -- JSON, with PII masked
+    decision TEXT NOT NULL,          -- JSON, the latest decision
+    status TEXT NOT NULL,            -- open | processing | closed
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
+
+
+# FULL survives power loss. Only the tests, whose databases are thrown away,
+# change this.
+SYNCHRONOUS = "FULL"
 
 
 @contextmanager
@@ -113,7 +127,7 @@ def get_conn():
     conn.execute("PRAGMA busy_timeout = 30000")
     conn.execute("PRAGMA secure_delete = ON")
     conn.execute("PRAGMA journal_mode = WAL")
-    conn.execute("PRAGMA synchronous = FULL")
+    conn.execute(f"PRAGMA synchronous = {SYNCHRONOUS}")
     try:
         yield conn
         conn.commit()

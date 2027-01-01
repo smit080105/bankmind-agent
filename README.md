@@ -37,7 +37,7 @@ The customer-facing agent is an AI relationship-manager assistant, not a human b
 - `AUTH_MODE` defaults to `entra`, which fails startup unless its required configuration is present. For local demos, explicitly set `AUTH_MODE=api_key` and configure the local key.
 - Set `AUTH_MODE=entra` to require Entra v2 access tokens. The API validates the RS256 signature against tenant JWKS and checks issuer, audience, and expiry. The browser uses MSAL with authorization-code/PKCE flow; access tokens remain in MSAL's session storage. Set `ENTRA_TENANT_ID`, `ENTRA_API_AUDIENCE`, `ENTRA_SPA_CLIENT_ID`, and `ENTRA_API_SCOPE`; optionally set `ENTRA_REDIRECT_URI`.
 - Configure an Entra API app registration to expose the delegated scope named in `ENTRA_API_SCOPE` and define app roles with values `BankMind.Reader`, `BankMind.Reviewer`, and `BankMind.Operator`. Assign users/groups explicitly. Reader permits data reads, Reviewer permits reads and escalation review, and Operator permits reads and decision submission. The API rejects valid tokens lacking the required role.
-- Entra route authorization is deny-by-default: only explicitly mapped read routes, `POST /api/decide` for Operators, and escalation review for Reviewers are allowed. Add a route's required role mapping and authorization tests before exposing any new `/api/*` endpoint.
+- Entra route authorization is deny-by-default: only explicitly mapped read routes, `POST /api/decide` and conversation replies/acceptances for Operators, and escalation review for Reviewers are allowed. Add a route's required role mapping and authorization tests before exposing any new `/api/*` endpoint.
 - `GET /api/auth/config` is public and returns only non-secret SPA configuration so the dashboard can initialize MSAL. `/api/health` is also public. Interactive API docs and OpenAPI schema are disabled when `AUTH_MODE=entra`; they remain available in local API-key mode.
 - `CORS_ALLOWED_ORIGINS` is a comma-separated allowlist; it defaults to the two local dashboard origins rather than `*`, and wildcard configuration is rejected at startup.
 - Request bodies are limited to 64 KiB, model values and human override fields are validated, API responses are marked `no-store`, and a restrictive Content Security Policy is set. Unexpected decision failures are logged server-side rather than returned to clients, and an escalation can transition out of `pending` only once.
@@ -80,9 +80,11 @@ Customer Request (Web / API)
 | Outcome | Meaning |
 | :--- | :--- |
 | `approved` | The requested terms were in policy and were executed. |
-| `counter_offer` | Policy allows different terms than requested. Nothing is executed; the customer accepts by sending a new request for those terms. |
-| `needs_information` | A required detail (such as the loan ID or fee amount) is missing. |
+| `counter_offer` | Policy allows different terms than requested. Nothing is executed until the customer accepts. |
+| `needs_information` | A required detail (such as the loan ID or fee amount) is missing. The customer can answer in the same conversation. |
 | `escalated` | A human must decide. A case always exists in the review queue. |
+
+The server runs the profile, fraud and policy checks before calling the model, and opens review cases itself. The model then needs one call to write the reply, or two when there is an action to take. Accepting an offer needs no model call: policy is checked again and exactly the offered terms are executed, once. Details in follow-up replies are read by fixed rules, and anything unclear is asked again.
 
 The outcome is settled by server code from recorded actions and trusted data, not from what the model says. A wording check also replaces replies that quote percentages, currency amounts or timeframes absent from the tool results, or that use common phrases claiming an unperformed action. It is pattern-based and won't catch every inaccurate statement.
 
@@ -111,6 +113,20 @@ The runner executes pytest without requiring live LLM credentials and reports te
 
 ---
 
+## Live Model Evaluation
+
+`evals/cases.json` holds 24 sample requests with their expected outcomes. To score the configured model on them:
+
+```bash
+python scripts/run_live_evals.py
+python scripts/run_live_evals.py --only fee
+python scripts/run_live_evals.py --compare evals/results/<earlier>.json
+```
+
+This calls the real provider and uses quota. Each case gets its own temporary database. It checks the outcome, whether the model's draft survived the wording check, and whether the reply gives the key facts, a clear next step and the case reference, uses the right currency, stays short, and avoids Markdown, internal terms and known false reasons. These are rule-based checks, so read the saved replies for tone. `--compare` lists the checks that changed since an earlier run.
+
+---
+
 ## Interactive Dashboard
 
 The dashboard provides three workflows:
@@ -132,6 +148,8 @@ Open **http://localhost:8000/**.
 | :--- | :--- | :--- |
 | `GET` | `/api/auth/config` | Public, non-secret configuration used to initialize local-key mode or Entra MSAL sign-in. |
 | `POST` | `/api/decide` | Evaluates request with supervisor (supports `Idempotency-Key`; key reuse with a different request returns HTTP 409). |
+| `POST` | `/api/conversations/{conversation_id}/reply` | Answers a `needs_information` question. Requires the Operator role under Entra. |
+| `POST` | `/api/conversations/{conversation_id}/accept` | Accepts an open `counter_offer`. Requires the Operator role under Entra. |
 | `GET` | `/api/escalations` | Lists pending escalations in the HITL underwriter queue. |
 | `GET` | `/api/escalations/{case_id}` | Retrieves full context and risk flags for an escalated case. |
 | `POST` | `/api/escalations/{case_id}/review` | Approves, rejects, or overrides an escalated case with audit trail. |

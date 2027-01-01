@@ -33,7 +33,7 @@ FRAUD_REVIEW_REASON = (
 def assess_request(request: DecisionRequest) -> dict:
     customer = db.get_customer(request.customer_id)
     if not customer:
-        return _result(request, missing=["a valid customer ID"])
+        return _result(request, missing={"customer_id": "a valid customer ID"})
 
     assessor = {
         RequestType.LOAN_RATE_NEGOTIATION: _assess_loan,
@@ -73,6 +73,11 @@ def _find(items: list[dict], key: str, value) -> dict | None:
     return next((item for item in items if value and item[key] == value), None)
 
 
+def _options(items: list[dict], id_key: str, type_key: str) -> str:
+    names = [f"{i[id_key]}, {i[type_key].replace('_', ' ')}" for i in items]
+    return f"({'; '.join(names) or 'none on file'})"
+
+
 def _result(request, evaluation=None, missing=None, offer=None,
             params=None, executable=False) -> dict:
     fraud_review = fraud_review_agent.review_request(request.customer_message)
@@ -91,7 +96,8 @@ def _result(request, evaluation=None, missing=None, offer=None,
     return {
         "status": status,
         "reasons": reasons,
-        "missing_information": missing or [],
+        "missing_information": list((missing or {}).values()),
+        "missing_fields": list(missing or {}),
         "evaluation": evaluation,
         "offer": offer if is_offer else None,
         "params": params if is_offer else None,
@@ -116,7 +122,9 @@ def _assess_loan(request, customer) -> dict:
     if not loan:
         # Without the loan its principal can't be checked against the
         # underwriting threshold.
-        return _result(request, evaluation, missing=["the ID of one of the customer's loans"])
+        return _result(request, evaluation, missing={
+            "loan_id": "which loan you mean " + _options(loans, "loan_id", "loan_type"),
+        })
 
     offer = negotiation_agent.negotiate_loan_rate(evaluation)
     rate = offer["offered_rate"]
@@ -137,11 +145,11 @@ def _assess_loan(request, customer) -> dict:
 def _assess_fee(request, customer) -> dict:
     amount = request.requested_value or 0
     evaluation = policy_agent.check_fee_waiver(customer, request.fee_type or "", amount)
-    missing = []
+    missing = {}
     if not request.fee_type:
-        missing.append("the type of fee")
+        missing["fee_type"] = "the type of fee (such as overdraft, late payment or ATM)"
     if not amount:
-        missing.append("the fee amount")
+        missing["requested_value"] = "the fee amount"
     if missing or evaluation["escalation_reasons"]:
         return _result(request, evaluation, missing=missing)
 
@@ -154,12 +162,15 @@ def _assess_fee(request, customer) -> dict:
 
 
 def _assess_credit_limit(request, customer) -> dict:
-    account = _find(db.get_accounts(request.customer_id), "account_id", request.account_id)
-    missing = []
+    accounts = db.get_accounts(request.customer_id)
+    account = _find(accounts, "account_id", request.account_id)
+    missing = {}
     if not account:
-        missing.append("the ID of one of the customer's accounts")
+        missing["account_id"] = (
+            "which account you mean " + _options(accounts, "account_id", "account_type")
+        )
     if not request.requested_value:
-        missing.append("the requested increase as a percentage")
+        missing["requested_value"] = "the increase you'd like, as a percentage"
     if not account:
         return _result(request, missing=missing)
 

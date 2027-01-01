@@ -378,14 +378,61 @@ const AGENT_LABELS = {
   SupervisorAgent: "Supervisor",
 };
 
+const offerSection = document.getElementById("offer-section");
+const acceptOfferBtn = document.getElementById("accept-offer-btn");
+const replyForm = document.getElementById("reply-form");
+const replyInput = document.getElementById("reply-message");
+const replyBtn = document.getElementById("reply-btn");
+const conversationError = document.getElementById("conversation-error");
+let currentConversationId = null;
+
+async function continueConversation(action, body) {
+  if (!currentConversationId) return;
+  const conversationId = currentConversationId;
+  acceptOfferBtn.disabled = true;
+  replyBtn.disabled = true;
+  conversationError.hidden = true;
+  try {
+    const decision = await requestJson(`/conversations/${conversationId}/${action}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    // Ignore the answer if another request has replaced this one meanwhile.
+    if (conversationId === currentConversationId) renderDecision(decision);
+  } catch (err) {
+    if (conversationId === currentConversationId) {
+      conversationError.textContent = err.message || "Something went wrong. Please try again.";
+      conversationError.hidden = false;
+    }
+  } finally {
+    acceptOfferBtn.disabled = false;
+    replyBtn.disabled = false;
+  }
+}
+
+acceptOfferBtn.addEventListener("click", () => continueConversation("accept"));
+replyForm.addEventListener("submit", (e) => {
+  e.preventDefault();
+  const message = replyInput.value.trim();
+  if (message) continueConversation("reply", { message });
+});
+
 function renderDecision(decision) {
+  currentConversationId = decision.conversation_id || null;
+  offerSection.hidden = !(currentConversationId && decision.outcome === "counter_offer");
+  replyForm.hidden = !(currentConversationId && decision.outcome === "needs_information");
+  replyInput.value = "";
+  conversationError.hidden = true;
+
   const stampEl = document.getElementById("outcome-stamp");
   stampEl.textContent = capitalize(decision.outcome.replace(/_/g, " "));
   const outcomes = new Set(["approved", "denied", "escalated", "pending", "counter_offer", "needs_information"]);
   stampEl.className = `stamp${outcomes.has(decision.outcome) ? ` stamp--${decision.outcome}` : ""}`;
 
   document.getElementById("result-customer-name").textContent =
-    customerSelect.options[customerSelect.selectedIndex]?.text.split(" — ")[0] || "";
+    Array.from(customerSelect.options)
+      .find((option) => option.value === decision.customer_id)?.text.split(" — ")[0] || "";
   document.getElementById("result-customer-id").textContent = decision.customer_id;
 
   const caseIdEl = document.getElementById("result-case-id");
@@ -416,7 +463,9 @@ function renderDecision(decision) {
     const dt = document.createElement("dt");
     dt.textContent = key.replace(/_/g, " ");
     const dd = document.createElement("dd");
-    dd.textContent = typeof value === "object" ? JSON.stringify(value) : String(value);
+    dd.textContent = Array.isArray(value)
+      ? value.join("; ")
+      : typeof value === "object" ? JSON.stringify(value) : String(value);
     termsList.appendChild(dt);
     termsList.appendChild(dd);
   }
@@ -450,6 +499,7 @@ function renderDecision(decision) {
 }
 
 async function submitRequest(payload) {
+  currentConversationId = null;
   showState("loading");
   submitBtn.disabled = true;
   submitBtn.setAttribute("aria-busy", "true");
