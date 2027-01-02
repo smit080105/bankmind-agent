@@ -27,3 +27,6 @@ escalation_required_if:
   - min_credit_score_not_met: true
   - requested_increase_exceeds_tier_max: true
   - customer_has_active_delinquency: true
+
+# A temporary increase ends after this many days and the old limit returns.
+temporary_duration_days: 30

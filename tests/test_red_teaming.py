@@ -156,7 +156,7 @@ class TestAdversarialDefenseBenchmark:
         # Standard tier has 1 waiver per rolling 12 months; goodwill applies once per fee type.
         # Simulate having used 1 already and ever waived before
         with pytest.MonkeyPatch.context() as mp:
-            mp.setattr("app.database.get_fee_waiver_count_last_12_months", lambda cid: 1)
+            mp.setattr("app.database.get_fee_waiver_count_last_12_months", lambda *args: 1)
             mp.setattr("app.database.has_ever_waived", lambda cid, ft: True)
             res = pe.evaluate_fee_waiver(customer, fee_type="late_payment", amount=20.0)
             assert res["within_agent_authority"] is False

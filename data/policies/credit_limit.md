@@ -15,6 +15,10 @@ Temporary increases (30-day) are capped as a percentage of the current limit,
 higher for higher tiers. Permanent increases follow a similar but more
 conservative scale, since they carry longer-term risk.
 
+## Temporary increases
+A temporary increase lasts 30 days. The previous limit then returns
+automatically. While one is active, any further increase needs human review.
+
 ## Escalation triggers
 Escalate whenever eligibility requirements are not met, the requested increase
 exceeds the tier's maximum percentage, or the customer has an active

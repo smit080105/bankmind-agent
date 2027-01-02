@@ -78,6 +78,12 @@ def evaluate_loan_negotiation(customer: dict, loan: dict | None,
             f"Loan principal {loan['principal']} exceeds the standard underwriting threshold."
         )
 
+    min_tenure = policy["min_tenure_months"]
+    if years * 12 < min_tenure:
+        escalation_reasons.append(
+            f"Customer has been with the bank for less than {min_tenure} months."
+        )
+
     requested_discount_bps = None
     if requested_rate is not None:
         requested_discount_bps = round((base_rate - requested_rate) * 100)
@@ -96,6 +102,7 @@ def evaluate_loan_negotiation(customer: dict, loan: dict | None,
         "loyalty_bps_applied": loyalty_bps,
         "requested_rate": requested_rate,
         "requested_discount_bps": requested_discount_bps,
+        "proof_required_above_bps": policy["competitor_proof_required_above_bps"],
         "within_agent_authority": len(escalation_reasons) == 0,
         "escalation_reasons": escalation_reasons,
     }
@@ -134,7 +141,12 @@ def evaluate_fee_waiver(customer: dict, fee_type: str, amount: float) -> dict[st
     if customer["account_status"] not in ("active", "good_standing"):
         escalation_reasons.append(f"Account status '{customer['account_status']}' requires review.")
 
+    same_type = db.get_fee_waiver_count_last_12_months(customer["customer_id"], fee_type)
+    tips = policy["prevention_tips"]
+    repeated = same_type + 1 >= policy["prevention_tip_from_waiver"]
+
     return {
+        "prevention_tip": tips.get(fee_type, tips["default"]) if repeated else None,
         "tier": tier,
         "annual_limit": annual_limit,
         "used_in_last_12_months": used_in_last_12_months,
@@ -193,6 +205,10 @@ def evaluate_credit_limit_increase(customer: dict, account: dict,
         "within_agent_authority": len(escalation_reasons) == 0,
         "escalation_reasons": escalation_reasons,
     }
+
+
+def temporary_limit_days() -> int:
+    return _load_policy("credit_limit")["temporary_duration_days"]
 
 
 def _account_age_months(opened_date: str) -> int:

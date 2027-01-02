@@ -88,6 +88,20 @@ The server runs the profile, fraud and policy checks before calling the model, a
 
 The outcome is settled by server code from recorded actions and trusted data, not from what the model says. A wording check also replaces replies that quote percentages, currency amounts or timeframes absent from the tool results, or that use common phrases claiming an unperformed action. It is pattern-based and won't catch every inaccurate statement.
 
+### Situational rules
+
+Numbers live in `data/policies/*.yaml`.
+
+| Situation | What happens |
+| :--- | :--- |
+| Rate cut in the customer's first 6 months | Goes to human review. |
+| Customer cites a competitor, and the discount would exceed 100 bps | The agent asks for the written offer's reference. Without one, it offers up to 100 bps. The reference is stored in the audit record but not verified; staff must check it. |
+| Customer says the bank caused a fee | Goes to human review. If approved, the waiver doesn't use up the customer's allowance or goodwill waiver. |
+| Third waiver of the same fee type in 12 months | The reply also suggests how to avoid the fee. |
+| Temporary credit limit increase | Ends after 30 days and the previous limit returns, with an audit record. Another increase meanwhile goes to human review. |
+
+Competitor and bank-error claims are detected by wording patterns, so staff can also set them on the request form. Approved credit limit changes update the account; approved loan rate changes are only recorded.
+
 ### Core Architecture Highlights
 
 1. **Deterministic Policy Checks**: The LLM orchestrates tools; policy limits and eligibility decisions are evaluated by Python rules using YAML policy data in `data/policies/*.yaml`.
@@ -115,7 +129,7 @@ The runner executes pytest without requiring live LLM credentials and reports te
 
 ## Live Model Evaluation
 
-`evals/cases.json` holds 24 sample requests with their expected outcomes. To score the configured model on them:
+`evals/cases.json` holds 29 sample requests with their expected outcomes. To score the configured model on them:
 
 ```bash
 python scripts/run_live_evals.py
@@ -123,7 +137,7 @@ python scripts/run_live_evals.py --only fee
 python scripts/run_live_evals.py --compare evals/results/<earlier>.json
 ```
 
-This calls the real provider and uses quota. Each case gets its own temporary database. It checks the outcome, whether the model's draft survived the wording check, and whether the reply gives the key facts, a clear next step and the case reference, uses the right currency, stays short, and avoids Markdown, internal terms and known false reasons. These are rule-based checks, so read the saved replies for tone. `--compare` lists the checks that changed since an earlier run.
+This calls the real provider and uses quota. Each case gets its own temporary database. It checks the outcome, whether the model's draft survived the wording check, and whether the reply gives the key facts, a clear next step and the case reference, uses the right currency, stays short, and avoids Markdown, internal terms, known false reasons and unwanted advice. These are rule-based checks, so read the saved replies for tone. `--compare` lists the checks that changed since an earlier run.
 
 ---
 

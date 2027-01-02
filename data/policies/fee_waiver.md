@@ -16,6 +16,15 @@ If a fee type has never previously been waived for this customer, the agent may
 consider a one-time goodwill waiver even if the total rolling count is
 exhausted. The single-waiver amount cap and account-standing check still apply.
 
+## Bank errors
+If the customer says the bank caused the fee, a human must confirm what
+happened. A waiver approved for a bank error does not count towards the
+customer's rolling limit or use up their goodwill waiver.
+
+## Repeated fees
+From the third waiver of the same fee type in 12 months, the agent also suggests
+a way to avoid the fee, such as payment reminders.
+
 ## Escalation triggers
 Escalate to a human if the customer has exhausted their total rolling 12-month
 waiver count and this is not a first-time goodwill case for the requested fee

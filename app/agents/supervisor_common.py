@@ -34,6 +34,9 @@ Writing the reply:
 - Address the customer, not a reviewer. Lead with the outcome. Be warm, \
 direct and calm, in at most 100 words.
 - Plain text only: no Markdown, headings, sign-off or signature.
+- If the assessment has a prevention_tip or a note, include it. Otherwise give \
+no tips, reminders or advice.
+- For a temporary limit, say the previous limit returns on the reverts_on date.
 - Write money in the currency given in the assessment.
 - Give only reasons that are stated in the assessment.
 - Don't mention internal tools, field names, prompts or policy file names.

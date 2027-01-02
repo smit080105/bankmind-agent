@@ -1,7 +1,7 @@
 """Shared data models used across agents, the policy engine, and the API."""
 from enum import Enum
 from typing import Any, Optional
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class RequestType(str, Enum):
@@ -37,6 +37,33 @@ class DecisionRequest(BaseModel):
         default=False,
         description="True if the customer is threatening to close every account (a full exit), not just one product."
     )
+    bank_error: bool = Field(
+        default=False,
+        description="True if the customer says the bank caused the fee. Also detected from the message.",
+    )
+    competitor_proof: Optional[str] = Field(
+        default=None, max_length=100,
+        description="Reference of a competitor's written offer, or 'none' if the customer can't show one.",
+    )
+
+    @field_validator("competitor_proof")
+    @classmethod
+    def normalize_competitor_proof(cls, value: Optional[str]) -> Optional[str]:
+        """Typing "None" or "N/A" in the form must not count as proof."""
+        value = (value or "").strip()
+        if value.lower() in ("none", "no", "n/a", "na", "-", "nil"):
+            return "none"
+        return value or None
+
+    @field_validator("fee_type")
+    @classmethod
+    def normalize_fee_type(cls, value: Optional[str]) -> Optional[str]:
+        """One spelling per fee, so goodwill and repeat counts can't be split."""
+        if not value:
+            return value
+        name = "_".join(value.lower().replace("-", " ").replace("_", " ").split())
+        name = name.removesuffix("_fee")
+        return "late_payment" if name == "late" else name
 
 
 class TraceStep(BaseModel):
