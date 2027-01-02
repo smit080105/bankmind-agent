@@ -1,5 +1,14 @@
 # Changelog
 
+## Situational Policy Rules
+- Loan rate cuts for customers of less than 6 months go to human review.
+- Discounts above 100 bps that cite a competitor need the reference of a written offer.
+- Fees blamed on the bank go to human review and, if waived, don't count towards limits.
+- The third waiver of the same fee type in 12 months comes with a tip for avoiding it.
+- Temporary credit limits end after 30 days and the previous limit returns.
+- Approved credit limit changes now update the account instead of only being recorded.
+- Fee types are normalized, so "Overdraft fee" and "overdraft" share one history.
+
 ## Faster Agent and Conversations
 - The server runs all read-only checks up front, so a request takes one or two model calls instead of five or six.
 - Added conversations: customers can accept a counter-offer or answer a question without starting over.

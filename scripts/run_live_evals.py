@@ -11,6 +11,7 @@ Usage:
 """
 import argparse
 import contextlib
+import datetime
 import io
 import json
 import re
@@ -65,21 +66,38 @@ def score(case: dict, decision: Decision) -> dict[str, bool]:
         "case reference": not decision.case_id or decision.case_id in text,
         "right currency": not re.search(r"[$€£]\s*\d|\bdollars?\b", lower),
         "no accusation": not re.search(r"fraud|evasion|suspicious", lower),
-        "no false reason": not any(m.lower() in lower for m in case.get("must_not_mention", [])),
+        "nothing unwanted": not any(m.lower() in lower for m in case.get("must_not_mention", [])),
         "concise": len(text.split()) <= MAX_WORDS,
         "plain text": not _MARKDOWN.search(text),
         "no internals": not _INTERNAL_TERMS.search(text),
     }
 
 
+def _apply_setup(case: dict):
+    """Adjusts the sample customer for cases that depend on their history."""
+    setup = case.get("setup", {})
+    customer_id = case["request"]["customer_id"]
+    today = datetime.date.today()
+    if "joined_days_ago" in setup:
+        joined = today - datetime.timedelta(days=setup["joined_days_ago"])
+        with database.get_conn() as conn:
+            conn.execute(
+                "UPDATE customers SET relationship_start_date = ? WHERE customer_id = ?",
+                (joined.isoformat(), customer_id),
+            )
+    for fee_type in setup.get("waived", []):
+        database.record_fee_waiver(customer_id, fee_type, 100, today.isoformat())
+
+
 @contextlib.contextmanager
-def seeded_database():
+def seeded_database(case: dict):
     original = database.DATABASE_PATH
     with tempfile.TemporaryDirectory(prefix="bankmind-live-", ignore_cleanup_errors=True) as folder:
         database.DATABASE_PATH = Path(folder) / "eval.db"
         try:
             with contextlib.redirect_stdout(io.StringIO()):
                 init_db.main()
+            _apply_setup(case)
             yield
         finally:
             database.DATABASE_PATH = original
@@ -88,7 +106,7 @@ def seeded_database():
 def run_case(case: dict) -> dict:
     request = DecisionRequest(**case["request"])
     for attempt in range(RETRIES + 1):
-        with seeded_database():
+        with seeded_database(case):
             started = time.perf_counter()
             try:
                 decision = supervisor.handle_request(request)

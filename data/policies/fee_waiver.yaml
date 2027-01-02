@@ -26,3 +26,12 @@ escalation_required_if:
   - waiver_count_this_year_exceeds_limit: true
   - single_waiver_amount_exceeds_tier_max: true
   - customer_account_status_not_in: ["active", "good_standing"]
+
+# From this many waivers of the same fee type in 12 months (counting the
+# current one), suggest a way to avoid the fee.
+prevention_tip_from_waiver: 3
+prevention_tips:
+  overdraft: Setting up low-balance alerts can help you avoid overdraft fees.
+  late_payment: Setting up payment reminders or automatic payments can help you avoid late fees.
+  atm: Using our own ATMs can help you avoid ATM fees.
+  default: Setting up account alerts can help you avoid this fee.

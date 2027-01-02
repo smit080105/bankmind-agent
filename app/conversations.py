@@ -14,6 +14,7 @@ import uuid
 from app import database as db
 from app.agents import supervisor
 from app.agents.assessment import assess_request
+from app.agents.claims import NO_PROOF
 from app.agents.decision_session import accept_offer
 from app.models import Decision, DecisionRequest
 from app.security.sanitizer import PIISanitizer
@@ -156,6 +157,28 @@ _NOT_AN_AMOUNT = re.compile(
 )
 
 
+_PROOF_REFERENCE = re.compile(
+    r"\b(?:ref(?:erence)?|letter|document|offer\s+(?:number|no|id|ref(?:erence)?))\b"
+    r"(?:\s*(?:number|no|id|code|is|[.:#]))*\s*((?=[\w/-]*\d)[A-Za-z0-9][\w/-]{3,})(?!\s*%|\.\d)",
+    re.IGNORECASE,
+)
+_NO_PROOF = re.compile(
+    r"\b(?:don't|do not|didn't|did not|haven't|have not)\s+(?:have|get|got|keep|kept)\b"
+    r"|\b(?:can't|cannot|can not|unable to)\s+(?:provide|share|show|get|prove|find)\b"
+    r"|\bno\s+(?:proof|reference|letter|document|paperwork|written)\b"
+    r"|\bnothing in writing\b|\b(?:only|just)\s+verbal\b",
+    re.IGNORECASE,
+)
+
+
+def _proof(text: str) -> str | None:
+    """The reference is recorded for staff to check; nothing here verifies it."""
+    reference = _PROOF_REFERENCE.search(text)
+    if reference:
+        return reference[1]
+    return NO_PROOF if _NO_PROOF.search(text.replace("’", "'")) else None
+
+
 def extract_details(req: DecisionRequest, message: str) -> dict:
     """Returns only the missing fields that the message states clearly."""
     text = PIISanitizer.redact(message)
@@ -173,6 +196,8 @@ def extract_details(req: DecisionRequest, message: str) -> dict:
             value = matches[0] if len(matches) == 1 else None
         elif field == "requested_value":
             value = _number(text, percent=req.request_type.value == "credit_limit_increase")
+        elif field == "competitor_proof":
+            value = _proof(text)
         else:
             value = None
         if value is not None:

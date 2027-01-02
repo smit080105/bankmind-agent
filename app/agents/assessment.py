@@ -14,7 +14,9 @@ Statuses:
                           so the customer has to accept them first.
 """
 from app import database as db
+from app import policy_engine
 from app.agents import fraud_review_agent, negotiation_agent, policy_agent
+from app.agents.claims import NO_PROOF, claims_bank_error, claims_competitor_offer
 from app.models import DecisionRequest, RequestType
 
 ACTION_FOR_REQUEST = {
@@ -51,8 +53,10 @@ def escalation_context(request: DecisionRequest) -> dict:
         context["requested_value"] = request.requested_value
     if request.request_type == RequestType.LOAN_RATE_NEGOTIATION:
         context["loan_id"] = request.loan_id
+        context["competitor_proof"] = request.competitor_proof
     elif request.request_type == RequestType.FEE_WAIVER:
         context["fee_type"] = request.fee_type
+        context["bank_error"] = is_bank_error(request)
     elif request.request_type == RequestType.RETENTION_OFFER:
         context["closing_all_accounts"] = request.closing_all_accounts
     else:
@@ -67,6 +71,10 @@ def escalation_context(request: DecisionRequest) -> dict:
                 account["credit_limit"] * (1 + request.requested_value / 100), 2
             )
     return context
+
+
+def is_bank_error(request: DecisionRequest) -> bool:
+    return request.bank_error or claims_bank_error(request.customer_message)
 
 
 def _find(items: list[dict], key: str, value) -> dict | None:
@@ -119,14 +127,35 @@ def _assess_loan(request, customer) -> dict:
         _add_reason(evaluation, "Customer has no existing loan on file to re-price.")
     if evaluation["escalation_reasons"]:
         return _result(request, evaluation)
+    missing = {}
     if not loan:
         # Without the loan its principal can't be checked against the
         # underwriting threshold.
-        return _result(request, evaluation, missing={
-            "loan_id": "which loan you mean " + _options(loans, "loan_id", "loan_type"),
-        })
+        missing["loan_id"] = "which loan you mean " + _options(loans, "loan_id", "loan_type")
 
     offer = negotiation_agent.negotiate_loan_rate(evaluation)
+    unproven_bps = evaluation["proof_required_above_bps"]
+    cites_competitor = (
+        request.competitor_proof is not None
+        or claims_competitor_offer(request.customer_message)
+    )
+    if cites_competitor and offer["discount_bps_used"] > unproven_bps:
+        if not request.competitor_proof:
+            missing["competitor_proof"] = (
+                "the reference number of the other bank's written offer, "
+                "or that you don't have one"
+            )
+        elif request.competitor_proof == NO_PROOF:
+            evaluation["max_discount_bps"] = unproven_bps
+            evaluation["floor_rate"] = round(evaluation["base_rate"] - unproven_bps / 100, 3)
+            offer = negotiation_agent.negotiate_loan_rate(evaluation)
+            evaluation["note"] = (
+                "This is the best rate available without a written competitor offer. "
+                "If you can share its reference number, a lower rate may be possible."
+            )
+    if missing:
+        return _result(request, evaluation, missing=missing)
+
     rate = offer["offered_rate"]
     if rate >= loan["current_rate"]:
         _add_reason(
@@ -150,6 +179,11 @@ def _assess_fee(request, customer) -> dict:
         missing["fee_type"] = "the type of fee (such as overdraft, late payment or ATM)"
     if not amount:
         missing["requested_value"] = "the fee amount"
+    if not missing and is_bank_error(request):
+        _add_reason(
+            evaluation,
+            "Customer says the bank caused this fee, so a person needs to confirm what happened.",
+        )
     if missing or evaluation["escalation_reasons"]:
         return _result(request, evaluation, missing=missing)
 
@@ -179,11 +213,19 @@ def _assess_credit_limit(request, customer) -> dict:
     )
     if not account.get("credit_limit") or account["credit_limit"] <= 0:
         _add_reason(evaluation, "The account has no existing credit limit to increase.")
+    active = db.get_active_temporary_limit(account["account_id"])
+    if active:
+        _add_reason(
+            evaluation,
+            f"A temporary increase is already active until {active['reverts_on']}.",
+        )
     if missing or evaluation["escalation_reasons"]:
         return _result(request, evaluation, missing=missing)
 
     evaluation["current_limit"] = account["credit_limit"]
     offer = negotiation_agent.negotiate_credit_limit(evaluation, account["credit_limit"])
+    if request.is_temporary:
+        offer["duration"] = f"{policy_engine.temporary_limit_days()} days"
     return _result(
         request, evaluation, offer=offer,
         params={

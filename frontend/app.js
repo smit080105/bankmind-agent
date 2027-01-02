@@ -542,6 +542,12 @@ form.addEventListener("submit", (e) => {
   if (accountId) payload.account_id = accountId;
   const feeType = formData.get("fee_type");
   if (feeType) payload.fee_type = feeType;
+  const competitorProof = (formData.get("competitor_proof") || "").trim();
+  if (competitorProof && payload.request_type === "loan_rate_negotiation") {
+    payload.competitor_proof = competitorProof;
+  }
+  payload.bank_error =
+    payload.request_type === "fee_waiver" && formData.get("bank_error") === "on";
   payload.closing_all_accounts = formData.get("closing_all_accounts") === "on";
   payload.is_temporary = formData.get("is_temporary") === "on";
 
@@ -560,6 +566,8 @@ document.querySelectorAll(".samples__item").forEach((btn) => {
     document.getElementById("loan_id").value = sample.loan_id ?? "";
     document.getElementById("account_id").value = sample.account_id ?? "";
     document.getElementById("fee_type").value = sample.fee_type ?? "";
+    document.getElementById("competitor_proof").value = "";
+    document.getElementById("bank_error").checked = false;
     document.getElementById("is_temporary").checked = !!sample.is_temporary;
     document.getElementById("closing_all_accounts").checked = !!sample.closing_all_accounts;
     customerMessageCount.textContent =

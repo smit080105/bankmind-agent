@@ -41,7 +41,7 @@ def test_case_names_are_unique():
 
 @pytest.mark.parametrize("case", CASES, ids=lambda c: c["name"])
 def test_expected_outcome_is_achievable(case):
-    with seeded_database():
+    with seeded_database(case):
         decision = run_agent(DecisionRequest(**case["request"]), ObedientModel(), 5)
     assert all(score(case, decision).values()), (decision.outcome, decision.reasoning)
 

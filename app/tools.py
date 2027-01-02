@@ -28,6 +28,7 @@ from app.agents import (
     escalation_agent,
     fraud_review_agent,
 )
+from app.agents.claims import NO_PROOF
 from app.models import DecisionRequest, RequestType
 
 TOOLS = [
@@ -555,7 +556,10 @@ def _execute_policy_checked(
         }
 
     if action_type == "loan_rate_change":
-        return execution_agent.execute_loan_rate_change(customer_id, **terms)
+        proof = request.competitor_proof
+        return execution_agent.execute_loan_rate_change(
+            customer_id, **terms, competitor_proof=proof if proof != NO_PROOF else None
+        )
     if action_type == "fee_waiver":
         return execution_agent.execute_fee_waiver(customer_id, **terms)
     if action_type == "credit_limit_change":

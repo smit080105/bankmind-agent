@@ -102,6 +102,16 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
     status TEXT NOT NULL DEFAULT 'completed'
 );
 
+CREATE TABLE IF NOT EXISTS temporary_limits (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    customer_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    previous_limit REAL,             -- restored when the increase ends
+    temporary_limit REAL NOT NULL,
+    reverts_on TEXT NOT NULL,        -- ISO date
+    status TEXT NOT NULL DEFAULT 'active' -- active | reverted | superseded
+);
+
 CREATE TABLE IF NOT EXISTS conversations (
     conversation_id TEXT PRIMARY KEY,
     request TEXT NOT NULL,           -- JSON, with PII masked
@@ -144,6 +154,15 @@ def init_schema():
             conn.execute("ALTER TABLE action_ledger ADD COLUMN prev_hash TEXT NOT NULL DEFAULT '0000000000000000000000000000000000000000000000000000000000000000'")
         if "record_hash" not in cols:
             conn.execute("ALTER TABLE action_ledger ADD COLUMN record_hash TEXT NOT NULL DEFAULT ''")
+        waiver_cols = [
+            col["name"]
+            for col in conn.execute("PRAGMA table_info(fee_waiver_history)").fetchall()
+        ]
+        if "counts_toward_limit" not in waiver_cols:
+            conn.execute(
+                "ALTER TABLE fee_waiver_history "
+                "ADD COLUMN counts_toward_limit INTEGER NOT NULL DEFAULT 1"
+            )
         idempotency_cols = [
             col["name"]
             for col in conn.execute("PRAGMA table_info(idempotency_keys)").fetchall()
@@ -164,11 +183,84 @@ def get_customer(customer_id: str) -> dict | None:
 
 
 def get_accounts(customer_id: str) -> list[dict]:
+    revert_expired_limits()  # so no decision is ever based on an expired limit
     with get_conn() as conn:
         rows = conn.execute(
             "SELECT * FROM accounts WHERE customer_id = ?", (customer_id,)
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+def get_active_temporary_limit(account_id: str) -> dict | None:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM temporary_limits WHERE account_id = ? AND status = 'active'",
+            (account_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def revert_expired_limits() -> int:
+    """Restores the old limit wherever a temporary increase has ended."""
+    query = "SELECT * FROM temporary_limits WHERE status = 'active' AND reverts_on <= ?"
+    today = datetime.date.today().isoformat()
+    with get_conn() as conn:
+        if not conn.execute(query, (today,)).fetchone():
+            return 0
+        conn.execute("BEGIN IMMEDIATE")
+        expired = conn.execute(query, (today,)).fetchall()
+        for row in expired:
+            conn.execute(
+                "UPDATE temporary_limits SET status = 'reverted' WHERE id = ?", (row["id"],)
+            )
+            # Leave the limit alone if something else has changed it since.
+            changed = conn.execute(
+                "UPDATE accounts SET credit_limit = ? WHERE account_id = ? AND credit_limit = ?",
+                (row["previous_limit"], row["account_id"], row["temporary_limit"]),
+            ).rowcount
+            if changed:
+                record_action_on_conn(
+                    conn, row["customer_id"], "credit_limit_reverted",
+                    json.dumps({
+                        "account_id": row["account_id"],
+                        "old_limit": row["temporary_limit"],
+                        "new_limit": row["previous_limit"],
+                    }),
+                    datetime.datetime.now().isoformat(), "executed",
+                )
+        return len(expired)
+
+
+def apply_credit_limit_on_conn(conn, customer_id: str, account_id: str | None,
+                               new_limit: float, reverts_on: str | None) -> float | None:
+    """Sets the account's limit and returns the old one. `reverts_on` makes it temporary."""
+    account = conn.execute(
+        "SELECT credit_limit FROM accounts WHERE account_id = ? AND customer_id = ?",
+        (account_id, customer_id),
+    ).fetchone()
+    if not account:
+        raise LookupError("The account was not found for this customer.")
+    active = conn.execute(
+        "SELECT * FROM temporary_limits WHERE account_id = ? AND status = 'active'",
+        (account_id,),
+    ).fetchone()
+    if active:
+        conn.execute(
+            "UPDATE temporary_limits SET status = 'superseded' WHERE id = ?", (active["id"],)
+        )
+    if reverts_on:
+        # Replacing one temporary limit with another must still end at the original.
+        original = active["previous_limit"] if active else account["credit_limit"]
+        conn.execute(
+            """INSERT INTO temporary_limits
+               (customer_id, account_id, previous_limit, temporary_limit, reverts_on)
+               VALUES (?, ?, ?, ?, ?)""",
+            (customer_id, account_id, original, new_limit, reverts_on),
+        )
+    conn.execute(
+        "UPDATE accounts SET credit_limit = ? WHERE account_id = ?", (new_limit, account_id)
+    )
+    return account["credit_limit"]
 
 
 def get_loans(customer_id: str) -> list[dict]:
@@ -179,7 +271,9 @@ def get_loans(customer_id: str) -> list[dict]:
         return [dict(r) for r in rows]
 
 
-def get_fee_waiver_count_last_12_months(customer_id: str) -> int:
+def get_fee_waiver_count_last_12_months(customer_id: str,
+                                        fee_type: str | None = None) -> int:
+    """Counts waivers, optionally of one type. Bank errors don't count."""
     today = datetime.date.today()
     try:
         cutoff = today.replace(year=today.year - 1)
@@ -189,9 +283,10 @@ def get_fee_waiver_count_last_12_months(customer_id: str) -> int:
     with get_conn() as conn:
         row = conn.execute(
             """SELECT COUNT(*) as cnt FROM fee_waiver_history
-               WHERE customer_id = ?
-                 AND date(waived_on) >= ? AND date(waived_on) <= ?""",
-            (customer_id, cutoff.isoformat(), today.isoformat()),
+               WHERE customer_id = ? AND counts_toward_limit = 1
+                 AND date(waived_on) >= ? AND date(waived_on) <= ?
+                 AND (? IS NULL OR fee_type = ?)""",
+            (customer_id, cutoff.isoformat(), today.isoformat(), fee_type, fee_type),
         ).fetchone()
         return row["cnt"] if row else 0
 
@@ -200,7 +295,7 @@ def has_ever_waived(customer_id: str, fee_type: str) -> bool:
     with get_conn() as conn:
         row = conn.execute(
             """SELECT COUNT(*) as cnt FROM fee_waiver_history
-               WHERE customer_id = ? AND fee_type = ?""",
+               WHERE customer_id = ? AND fee_type = ? AND counts_toward_limit = 1""",
             (customer_id, fee_type),
         ).fetchone()
         return (row["cnt"] if row else 0) > 0
@@ -216,11 +311,13 @@ def record_fee_waiver(customer_id: str, fee_type: str, amount: float, waived_on:
 
 
 def record_fee_waiver_on_conn(conn, customer_id: str, fee_type: str,
-                              amount: float, waived_on: str):
+                              amount: float, waived_on: str,
+                              counts_toward_limit: bool = True):
     conn.execute(
-        """INSERT INTO fee_waiver_history (customer_id, fee_type, amount, waived_on)
-           VALUES (?, ?, ?, ?)""",
-        (customer_id, fee_type, amount, waived_on),
+        """INSERT INTO fee_waiver_history
+           (customer_id, fee_type, amount, waived_on, counts_toward_limit)
+           VALUES (?, ?, ?, ?, ?)""",
+        (customer_id, fee_type, amount, waived_on, int(counts_toward_limit)),
     )
 
 

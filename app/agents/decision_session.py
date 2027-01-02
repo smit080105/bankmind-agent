@@ -104,6 +104,7 @@ class DecisionSession:
         self.outcome: str | None = None
         self.terms: dict[str, Any] = {}
         self.case_id: str | None = None
+        self.extras: list[str] = []  # advice the standard reply must include too
         self.record_hash: str | None = None
         self._evidence = [
             req.model_dump_json(include={"customer_message", "requested_value"})
@@ -153,8 +154,14 @@ class DecisionSession:
             briefing["offer"] = self.call_tool(ToolCall(negotiate, {}))
             briefing["policy_facts"] = {
                 k: v for k, v in assessed["evaluation"].items()
-                if k not in ("policy_context", "citations", "escalation_reasons")
+                if k not in ("policy_context", "citations", "escalation_reasons",
+                             "prevention_tip", "note", "proof_required_above_bps")
             }
+        if status != "needs_information":
+            for extra in ("prevention_tip", "note"):
+                if assessed["evaluation"].get(extra):
+                    briefing[extra] = assessed["evaluation"][extra]
+                    self.extras.append(briefing[extra])
         text = (
             customer_request_text(self.req)
             + "\n\nServer assessment:\n" + json.dumps(briefing, default=str)
@@ -195,7 +202,7 @@ class DecisionSession:
                 f"Replaced the drafted reply: {problem}.",
             )
         if problem or not text:
-            text = self._standard_reply()
+            text = " ".join([self._standard_reply(), *self.extras])
 
         return Decision(
             customer_id=self.req.customer_id,
@@ -281,7 +288,10 @@ def _describe(terms: dict) -> str:
         return f"a loan rate of {terms.get('new_rate', terms.get('offered_rate'))}%"
     if "new_limit" in terms:
         kind = "temporary" if terms.get("is_temporary") else "permanent"
-        return f"a {kind} credit limit of ₹{terms['new_limit']:,.2f}"
+        text = f"a {kind} credit limit of ₹{terms['new_limit']:,.2f}"
+        if terms.get("reverts_on"):
+            text += f", until your previous limit returns on {terms['reverts_on']}"
+        return text
     if "credit_amount" in terms or "granted_credit" in terms:
         return f"a credit of ₹{terms.get('credit_amount', terms.get('granted_credit')):,.2f}"
     return f"a fee waiver of ₹{terms.get('amount', terms.get('waived_amount')):,.2f}"

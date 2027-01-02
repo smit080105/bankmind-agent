@@ -40,3 +40,10 @@ escalation_required_if:
   - customer_credit_score_below: 580
   - customer_has_active_delinquency: true
   - loan_amount_exceeds: 2500000   # INR, tune per market
+
+# Customers newer than this go to a human for any rate cut.
+min_tenure_months: 6
+
+# When the customer cites a competitor, discounts above this need the
+# reference of a written offer. Without one, this is the most we can give.
+competitor_proof_required_above_bps: 100

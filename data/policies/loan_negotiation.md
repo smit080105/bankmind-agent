@@ -31,9 +31,19 @@ but only if matching stays within the absolute floor above. If matching the
 competitor's rate would require exceeding the floor, the agent should not agree
 on the spot; this must be escalated with the competitor offer details attached.
 
+## Proof of a competitor offer
+When a customer cites a competitor's offer, any discount above 100 basis points
+(1.00%) needs the reference of that written offer. A customer who cannot provide
+one may still be offered up to 100 basis points.
+
+## New customers
+A customer who has been with the bank for less than 6 months cannot be given a
+rate cut by the agent. The request goes to a human loan officer.
+
 ## Escalation triggers
 A case must be escalated to a human loan officer if any of the following are true:
 - The discount needed exceeds 200 basis points.
 - The customer's credit score is below 580.
 - The customer has an active delinquency on any account.
 - The loan amount requested exceeds the standard underwriting threshold.
+- The customer has been with the bank for less than 6 months.

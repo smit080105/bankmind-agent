@@ -4,6 +4,7 @@ cryptographic audit verification, and double-entry accounting.
 API routes live under /api/* so the dashboard can be mounted at the root
 path without any route-collision ambiguity.
 """
+import asyncio
 import hashlib
 import hmac
 import json
@@ -37,6 +38,7 @@ from app.config import (
 )
 from app.database import (
     init_schema,
+    revert_expired_limits,
     get_conn,
     get_customer,
     get_escalations,
@@ -68,6 +70,16 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 logger = logging.getLogger("bankmind")
 
 IDEMPOTENCY_KEY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{7,127}$")
+
+
+async def _revert_expired_limits_hourly():
+    """Ends temporary increases on time even if nobody uses the account."""
+    while True:
+        try:
+            await run_in_threadpool(revert_expired_limits)
+        except Exception:
+            logger.exception("Could not revert expired temporary limits")
+        await asyncio.sleep(3600)
 
 
 @asynccontextmanager
@@ -105,7 +117,11 @@ async def lifespan(app: FastAPI):
     else:
         raise RuntimeError("AUTH_MODE must be either 'api_key' or 'entra'.")
     init_schema()
-    yield
+    revert_task = asyncio.create_task(_revert_expired_limits_hourly())
+    try:
+        yield
+    finally:
+        revert_task.cancel()
 
 
 app = FastAPI(
@@ -513,16 +529,21 @@ def review_escalation(case_id: str, review: EscalationReviewRequest):
                 customer_id, context.get("fee_type") or "general",
                 approved_value("waived_amount", requested or context.get("amount")),
                 conn=conn,
+                bank_error=bool(context.get("bank_error")),
             )
         if req_type == "credit_limit_increase":
             # requested_value is a percentage for this type, not a limit.
-            return execution_agent.execute_credit_limit_change(
-                customer_id,
-                context.get("account_id"),
-                approved_value("new_limit", context.get("requested_new_limit")),
-                context.get("is_temporary", False),
-                conn=conn,
-            )
+            new_limit = approved_value("new_limit", context.get("requested_new_limit"))
+            try:
+                return execution_agent.execute_credit_limit_change(
+                    customer_id,
+                    context.get("account_id"),
+                    new_limit,
+                    context.get("is_temporary", False),
+                    conn=conn,
+                )
+            except LookupError as e:
+                raise HTTPException(status_code=422, detail=str(e)) from e
         if req_type == "retention_offer":
             return execution_agent.execute_retention_credit(
                 customer_id, approved_value("credit_amount", requested), conn=conn
